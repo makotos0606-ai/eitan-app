@@ -1,9 +1,8 @@
 // ===== 設定 =====
 const CONFIG = {
-  studentPassword: 'eigo2024',    // 生徒用パスワード（後で変更可）
-  teacherPassword: 'sensei2024',  // 先生用パスワード（後で変更可）
   grades: ['1年', '2年', '3年'],
   classes: ['1組', '2組', '3組', '4組', '5組', '6組'],
+  numbers: Array.from({length: 50}, (_, i) => i + 1),
   lessons: Array.from({length: 12}, (_, i) => `Lesson ${i + 1}`),
    ranks: [
     { name: 'ペンギンちゃん',   emoji: '🐧', min: 0,     max: 599   },
@@ -28,9 +27,9 @@ const CONFIG = {
 
 // ===== 状態管理 =====
 const state = {
-  screen: 'login',      // login | nameEntry | home | typing | quiz | ranking | teacher
+  screen: 'login',
   role: null,           // student | teacher
-  student: null,        // { id, name, grade, class, points }
+  student: null,        // { id, grade, class, number, points } — この画面のメモリーのみ
   typingState: null,
   quizState: null,
   teacherTab: 'words',
@@ -38,11 +37,18 @@ const state = {
 
 const db = window.__db;
 const F  = window.__firebase;
+const A  = window.__auth;
 
 // ===== ユーティリティ =====
 const app = document.getElementById('app');
 
 function render(html) { app.innerHTML = html; }
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[ch]);
+}
 
 function toast(msg, duration = 2500) {
   const el = document.createElement('div');
@@ -128,61 +134,35 @@ function rankProgress(points) {
 }
 
 // ===== DB ヘルパー =====
-async function getStudent(id) {
-  const snap = await F.getDoc(F.doc(db, 'students', id));
-  return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+
+function profileLabel(profile) {
+  return profile.grade + profile.class + profile.number + '番';
 }
 
-async function saveStudent(student) {
-  await F.setDoc(F.doc(db, 'students', student.id), {
-    name: student.name,
-    grade: student.grade,
-    class: student.class,
-    points: student.points,
-    updatedAt: Date.now(),
-  });
-}
-
-// ポイント加算：画面には即反映し、保存は裏でまとめて行う（体感速度UP）
-let _pendingPts = 0;
-let _ptsSaveTimer = null;
+const personalBests = new Map();
 
 function addPoints(studentId, pts) {
-  if (!state.student) return;
-  const oldRank = getRank(state.student.points);
-  state.student.points += pts;          // 即ローカル反映
-  const newRank = getRank(state.student.points);
+  const student = state.student;
+  if (!student || student.id !== studentId) return;
+  const oldRank = getRank(student.points);
+  student.points += pts;
+  const newRank = getRank(student.points);
   if (newRank.name !== oldRank.name) showRankUp(newRank);
-
-  // 保存は1.5秒間まとめて1回だけ書き込む
-  _pendingPts += pts;
-  if (_ptsSaveTimer) clearTimeout(_ptsSaveTimer);
-  _ptsSaveTimer = setTimeout(() => flushPoints(studentId), 1500);
-  return state.student.points;
+  return student.points;
 }
 
-async function flushPoints(studentId) {
-  if (_pendingPts === 0) return;
-  const toSave = _pendingPts;
-  _pendingPts = 0;
-  try {
-    const inc = F.increment
-      ? F.increment
-      : (await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js")).increment;
-    await F.updateDoc(F.doc(db, 'students', studentId), {
-      points: inc(toSave),
-      updatedAt: Date.now(),
-    });
-  } catch(e) {
-    _pendingPts += toSave; // 失敗したら次回に持ち越し
-  }
+function savePersonalBest(kind, record) {
+  const old = personalBests.get(kind);
+  const metric = r => kind === 'typing' ? r.timeSec / r.total : r.timeSec;
+  if (old && metric(old) <= metric(record)) return old;
+  personalBests.set(kind, record);
+  return record;
 }
 
-// 画面を閉じる直前にも保存を試みる
-window.addEventListener('beforeunload', () => {
-  if (_pendingPts !== 0 && state.student) flushPoints(state.student.id);
-});
-
+function personalBestLine(record, label, average = false) {
+  const seconds = average ? record.timeSec / record.total : record.timeSec;
+  return '<p style="font-weight:700">🏅 ' + label + ' ' + formatMemTime(seconds * 1000) + '</p>';
+}
 // 単語キャッシュ（5分間有効）— 2回目以降のロードを一瞬に
 const _wordsCache = new Map();
 const WORDS_CACHE_MS = 5 * 60 * 1000;
@@ -199,7 +179,7 @@ async function getWordsRaw(grade, cls, lesson) {
     F.where('lesson', '==', lesson)
   );
   const snap = await F.getDocs(q);
-  const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  const data = snap.docs.map(material).filter(Boolean);
   _wordsCache.set(key, { at: Date.now(), data });
   return data;
 }
@@ -215,217 +195,170 @@ async function getPatternsByLesson(grade, cls, lesson) {
 }
 
 // 学年・クラスの全文型パズル文を取得（生徒用）
+
 async function getPatternsFor(grade, cls) {
-  const all = await getAllWords();
-  return all.filter(w => w.kind === 'pattern' && w.grade === grade && w.class === cls);
+  const q = F.query(
+    F.collection(db, 'words'),
+    F.where('grade', '==', grade),
+    F.where('class', '==', cls)
+  );
+  const snap = await F.getDocs(q);
+  return snap.docs.map(d => material(d)).filter(w => w?.kind === 'pattern');
 }
 
-async function getAllStudents() {
-  const snap = await F.getDocs(F.collection(db, 'students'));
-  return snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.points - a.points);
+
+function material(snapshot) {
+  const d = snapshot.data();
+  if (!CONFIG.grades.includes(d.grade) || !CONFIG.classes.includes(d.class) ||
+      !CONFIG.lessons.includes(d.lesson) || typeof d.ja !== 'string' || d.ja.length > 600) return null;
+  if (d.kind === 'pattern') {
+    if (!Array.isArray(d.chunks) || d.chunks.length < 2 || d.chunks.length > 40 ||
+        !d.chunks.every(c => c && Object.hasOwn(PAT_LABEL, c.role) && typeof c.text === 'string' && c.text.length <= 300)) return null;
+    return { ...d, id: snapshot.id, pattern: d.chunks.map(c => c.role).join(' + ') };
+  }
+  if (typeof d.en !== 'string' || !d.en || d.en.length > 300) return null;
+  return { ...d, id: snapshot.id, kind: 'word' };
 }
 
 async function getAllWords() {
   const snap = await F.getDocs(F.collection(db, 'words'));
-  return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  return snap.docs.map(material).filter(Boolean);
 }
 
 async function deleteWord(id) {
-  const del = F.deleteDoc
-    ? F.deleteDoc
-    : (await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js")).deleteDoc;
-  await del(F.doc(db, 'words', id));
-  _wordsCache.clear(); // キャッシュを無効化
+  await F.deleteDoc(F.doc(db, 'words', id));
+  _wordsCache.clear();
 }
-
 // ===== 画面描画 =====
 
 // --- ログイン ---
-function showLogin() {
+let loginPending = false;
+
+function options(values) {
+  return values.map(value => `<option value="${value}">${value}</option>`).join('');
+}
+
+function showLogin(tab = 'student', message = '') {
   state.screen = 'login';
   render(`
-    <div class="page-center">
-      <div class="card login-card">
-        <div class="mascot">📚</div>
-        <h2>英単語チャレンジ！</h2>
-        <p>パスワードを入力してスタート</p>
-        <div class="login-tabs">
-          <button class="active" onclick="setLoginTab('student', this)">生徒</button>
-          <button class="inactive" onclick="setLoginTab('teacher', this)">先生</button>
-        </div>
-        <div id="login-form">
-          <div class="form-group">
-            <label>パスワード</label>
-            <input type="password" id="pw-input" placeholder="パスワードを入力" onkeydown="if(event.key==='Enter')doLogin()">
-          </div>
-          <button class="btn-primary btn-full" onclick="doLogin()">ログイン</button>
-        </div>
-        <p id="login-error" style="color:#ef4444;margin-top:12px;font-size:.9rem;min-height:20px"></p>
+    <div class="page-center"><div class="card login-card">
+      <div class="mascot">📚</div><h2>英単語チャレンジ！</h2>
+      <div class="login-tabs">
+        <button type="button" class="${tab === 'student' ? 'active' : 'inactive'}" data-click="showLogin" data-arg="student">生徒</button>
+        <button type="button" class="${tab === 'teacher' ? 'active' : 'inactive'}" data-click="showLogin" data-arg="teacher">先生</button>
       </div>
-    </div>
+      <form id="app-login">
+        ${tab === 'student' ? `
+          <div class="form-group"><label for="login-grade">学年</label>
+            <select id="login-grade" required><option value="">学年を選ぶ</option>${options(CONFIG.grades)}</select></div>
+          <div class="form-group"><label for="login-class">組</label>
+            <select id="login-class" required><option value="">組を選ぶ</option>${options(CONFIG.classes)}</select></div>
+          <div class="form-group"><label for="login-number">出席番号</label>
+            <select id="login-number" required><option value="">番号を選ぶ</option>${options(CONFIG.numbers)}</select></div>
+        ` : '<p>先生用パスワードを入力してください。</p>'}
+        <div class="form-group"><label for="pw-input">パスワード</label>
+          <input type="password" id="pw-input" autocomplete="off" maxlength="4096" required></div>
+        <button type="submit" class="btn-primary btn-full">ログイン</button>
+      </form>
+      <p id="login-error" role="status" style="color:#b91c1c;min-height:20px">${escapeHtml(message)}</p>
+    </div></div>
   `);
-  document.getElementById('pw-input').focus();
-}
-
-let loginTab = 'student';
-window.setLoginTab = (tab, btn) => {
-  loginTab = tab;
-  document.querySelectorAll('.login-tabs button').forEach(b => {
-    b.className = 'inactive';
+  document.getElementById('app-login').addEventListener('submit', event => {
+    event.preventDefault();
+    if (loginPending) return;
+    const pass = document.getElementById('pw-input');
+    const password = pass.value;
+    pass.value = '';
+    if (tab === 'teacher') {
+      completeLogin('teacher', password);
+      return;
+    }
+    const grade = document.getElementById('login-grade').value;
+    const cls = document.getElementById('login-class').value;
+    const number = Number(document.getElementById('login-number').value);
+    if (CONFIG.grades.includes(grade) && CONFIG.classes.includes(cls) && CONFIG.numbers.includes(number)) {
+      completeLogin('student', password, { grade, class: cls, number });
+    }
   });
-  btn.className = 'active';
-};
-
-window.doLogin = () => {
-  const pw = document.getElementById('pw-input').value.trim();
-  if (loginTab === 'student' && pw === CONFIG.studentPassword) {
-    state.role = 'student';
-    showNameEntry();
-  } else if (loginTab === 'teacher' && pw === CONFIG.teacherPassword) {
-    state.role = 'teacher';
-    showTeacher();
-  } else {
-    document.getElementById('login-error').textContent = 'パスワードが違います';
-    document.getElementById('pw-input').value = '';
-    document.getElementById('pw-input').focus();
-  }
-};
-
-// --- 名前・学年・クラス登録 ---
-let entryGrade = '', entryClass = '';
-
-function showNameEntry() {
-  state.screen = 'nameEntry';
-  render(`
-    <div class="container" style="max-width:520px;padding-top:40px">
-      <div class="card">
-        <h2 style="margin-bottom:4px;color:var(--primary)">📝 プロフィール登録</h2>
-        <p style="color:var(--muted);margin-bottom:16px">最初に情報を入力してね！</p>
-        <div style="background:#fffbeb;border-left:4px solid #f59e0b;border-radius:0 8px 8px 0;padding:10px 14px;margin-bottom:18px;font-size:.88rem;color:#78350f;line-height:1.6">
-          ⚠️ 名前を間違えると、ポイントが正しく反映されないことがあるよ！<br>よく確認してから登録しよう。
-        </div>
-        <div class="form-group">
-          <label>名前（下の名前をひらがなで入力）</label>
-          <input type="text" id="name-input" placeholder="例：たろう" maxlength="20">
-          <p style="font-size:.8rem;color:var(--muted);margin-top:4px">※ 苗字は不要です。下の名前だけひらがなで入力してください。</p>
-        </div>
-        <div class="form-group">
-          <label>学年</label>
-          <div class="select-grid" id="grade-grid">
-            ${CONFIG.grades.map(g => `<button class="select-btn" onclick="selectGrade('${g}',this)">${g}</button>`).join('')}
-          </div>
-        </div>
-        <div class="form-group">
-          <label>クラス</label>
-          <div class="select-grid" id="class-grid">
-            ${CONFIG.classes.map(c => `<button class="select-btn" onclick="selectClass('${c}',this)">${c}</button>`).join('')}
-          </div>
-        </div>
-        <button class="btn-primary btn-full" onclick="doRegister()">スタート！🚀</button>
-        <p id="reg-error" style="color:#ef4444;margin-top:10px;font-size:.9rem;min-height:18px"></p>
-      </div>
-    </div>
-  `);
 }
-
-window.selectGrade = (g, btn) => {
-  entryGrade = g;
-  document.querySelectorAll('#grade-grid .select-btn').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-};
-window.selectClass = (c, btn) => {
-  entryClass = c;
-  document.querySelectorAll('#class-grid .select-btn').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-};
-
-window.doRegister = async () => {
-  const name = document.getElementById('name-input').value.trim();
-  if (!name) { document.getElementById('reg-error').textContent = '名前を入力してください'; return; }
-  if (!entryGrade) { document.getElementById('reg-error').textContent = '学年を選んでください'; return; }
-  if (!entryClass) { document.getElementById('reg-error').textContent = 'クラスを選んでください'; return; }
-
-  const id = `${entryGrade}_${entryClass}_${name}`;
-  let student = await getStudent(id);
-  if (!student) {
-    student = { id, name, grade: entryGrade, class: entryClass, points: 0 };
-    await saveStudent(student);
-  }
-  state.student = student;
-  localStorage.setItem('eitanStudentId', id); // 次回から自動ログイン
-  showHome();
-};
-
-// ===== 苦手単語（端末に記憶＋Firestoreにも記録） =====
-function _weakKey() { return `eitanWeak_${state.student?.id || ''}`; }
-function getWeakWords() {
-  try { return JSON.parse(localStorage.getItem(_weakKey()) || '{}'); } catch(e) { return {}; }
-}
-function recordWeak(word) {
-  if (!word?.en) return;
-  const w = getWeakWords();
-  const k = word.en.toLowerCase();
-  w[k] = { en: word.en, ja: word.ja, n: (w[k]?.n || 0) + 1 };
-  localStorage.setItem(_weakKey(), JSON.stringify(w));
-  // 先生の分析用に記録（失敗しても無視）
+async function completeLogin(role, password, selection) {
+  if (loginPending || state.role) return;
+  loginPending = true;
+  const loginError = document.getElementById('login-error');
+  if (loginError) loginError.textContent = '確認中…';
   try {
-    F.addDoc(F.collection(db, 'mistakes'), {
-      grade: state.student.grade, class: state.student.class,
-      en: word.en, ja: word.ja, at: Date.now(),
-    }).catch(() => {});
-  } catch(e) {}
+    const email = role === 'student' ? 'practice@students.eitan.invalid' : 'teacher@staff.eitan.invalid';
+    const { user } = await A.signInWithEmailAndPassword(A.auth, email, password);
+    const member = await F.getDocFromServer(F.doc(db, 'members', user.uid));
+    const profile = member.data();
+    if (!profile?.enabled || profile.role !== role) throw new Error('Access denied');
+    if (role === 'student') {
+      state.student = { id: user.uid, ...selection, points: 0 };
+    }
+    state.role = role;
+    if (role === 'teacher') await showTeacher();
+    else showHome();
+  } catch (error) {
+    state.role = null;
+    state.student = null;
+    await A.signOut(A.auth).catch(() => {});
+    const messages = {
+      'auth/too-many-requests': '試行回数が上限に達しました。時間をおいてお試しください。',
+      'auth/network-request-failed': '通信状況を確認して、もう一度お試しください。',
+    };
+    const fallback = role === 'teacher' ? '先生用パスワードを確認してください。' : '学年・組・番号・生徒用パスワードを確認してください。';
+    showLogin(role, messages[error?.code] || fallback);
+  } finally {
+    loginPending = false;
+  }
 }
+
+
+async function logout() {
+  if (state.screen === 'logout') return;
+  state.screen = 'logout';
+  state.role = null;
+  state.student = null;
+  render('<div class="page-center"><p>ログアウト中…</p></div>');
+  try { await A.signOut(A.auth); }
+  finally { location.reload(); }
+}
+// ===== 苦手単語・ミッション =====
+const weakWords = new Map();
+function getWeakWords() { return [...weakWords.values()]; }
+
+function recordWeak(word) {
+  const student = state.student;
+  if (!student || !word?.en) return;
+  const key = word.en.toLowerCase();
+  weakWords.set(key, { en: word.en, ja: word.ja, n: (weakWords.get(key)?.n || 0) + 1 });
+}
+
+
 function weakCorrect(word) {
   if (!word?.en) return;
-  const w = getWeakWords();
-  const k = word.en.toLowerCase();
-  if (!w[k]) return;
-  w[k].n--;
-  if (w[k].n <= 0) delete w[k]; // 克服！
-  localStorage.setItem(_weakKey(), JSON.stringify(w));
+  const key = word.en.toLowerCase();
+  const mistake = weakWords.get(key);
+  if (mistake && --mistake.n <= 0) weakWords.delete(key);
 }
 
-// ===== 連続ログイン＆今日のミッション =====
-const DAILY_GOAL = 20;   // 1日の目標正解数
-const DAILY_BONUS = 15;  // 達成ボーナス
-
-function _todayStr() { const d = new Date(); return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`; }
-
-function updateStreak() {
-  const key = `eitanStreak_${state.student?.id || ''}`;
-  let st; try { st = JSON.parse(localStorage.getItem(key) || 'null'); } catch(e) { st = null; }
-  const today = _todayStr();
-  const yest = (() => { const d = new Date(Date.now() - 864e5); return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`; })();
-  if (!st || (st.last !== today && st.last !== yest)) st = { last: today, n: 1 };
-  else if (st.last === yest) st = { last: today, n: st.n + 1 };
-  localStorage.setItem(key, JSON.stringify(st));
-  return st.n;
-}
-
-function getDaily() {
-  const key = `eitanDaily_${state.student?.id || ''}`;
-  let d; try { d = JSON.parse(localStorage.getItem(key) || 'null'); } catch(e) { d = null; }
-  if (!d || d.date !== _todayStr()) d = { date: _todayStr(), count: 0, rewarded: false };
-  return d;
-}
+const DAILY_GOAL = 20;
+const DAILY_BONUS = 15;
+const daily = { count: 0, rewarded: false };
 
 function bumpDaily() {
   if (!state.student) return;
-  const key = `eitanDaily_${state.student.id}`;
-  const d = getDaily();
-  d.count++;
-  if (d.count >= DAILY_GOAL && !d.rewarded) {
-    d.rewarded = true;
+  daily.count++;
+  if (daily.count >= DAILY_GOAL && !daily.rewarded) {
+    daily.rewarded = true;
     addPoints(state.student.id, DAILY_BONUS);
-    toast(`🎯 今日のミッション達成！ +${DAILY_BONUS}pt`, 3000);
+    toast('🎯 この回のミッション達成！ +' + DAILY_BONUS + 'pt', 3000);
     playSfx('win');
   }
-  localStorage.setItem(key, JSON.stringify(d));
 }
-
 // ===== 苦手単語だけ練習 =====
 window.showWeakMenu = () => {
-  const weak = Object.values(getWeakWords());
+  const weak = getWeakWords();
   if (weak.length === 0) { toast('苦手な単語はないよ！すごい！🎉', 2500); return; }
   render(`
     ${header()}
@@ -434,13 +367,13 @@ window.showWeakMenu = () => {
         <h2 style="color:#ef4444;margin-bottom:4px">💪 苦手な単語だけ練習</h2>
         <p style="color:var(--muted);margin-bottom:16px">まちがえた単語 ${weak.length}語 に挑戦！正解すればリストから消えるよ</p>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:20px">
-          ${weak.slice(0, 30).map(w => `<span style="background:#fef2f2;color:#b91c1c;border-radius:8px;padding:4px 10px;font-size:.85rem;font-weight:600">${w.en}</span>`).join('')}
+          ${weak.slice(0, 30).map(w => `<span style="background:#fef2f2;color:#b91c1c;border-radius:8px;padding:4px 10px;font-size:.85rem;font-weight:600">${escapeHtml(w.en)}</span>`).join('')}
           ${weak.length > 30 ? `<span style="color:var(--muted)">…ほか${weak.length - 30}語</span>` : ''}
         </div>
         <div style="display:grid;gap:10px">
-          <button class="btn-primary" onclick='startTypingHint(${JSON.stringify(weak).replace(/'/g, "&#39;")})'>✏️ タイピングで練習</button>
-          ${weak.length >= 2 ? `<button class="btn-primary" style="background:linear-gradient(135deg,#7c3aed,#c026d3)" onclick='startQuiz(${JSON.stringify(weak).replace(/'/g, "&#39;")})'>🧠 4択テストで練習</button>` : ''}
-          <button class="btn-secondary" onclick="showHome()">← 戻る</button>
+          <button class="btn-primary" data-click="typeWeak">✏️ タイピングで練習</button>
+          ${weak.length >= 2 ? `<button class="btn-primary" style="background:linear-gradient(135deg,#7c3aed,#c026d3)" data-click="quizWeak">🧠 4択テストで練習</button>` : ''}
+          <button class="btn-secondary" data-click="showHome">← 戻る</button>
         </div>
       </div>
     </div>
@@ -449,22 +382,21 @@ window.showWeakMenu = () => {
 
 // --- ホーム ---
 function showHome() {
+  if (!state.student) return;
   state.screen = 'home';
   const s = state.student;
   const rank = getRank(s.points);
   const next = getNextRank(s.points);
   const prog = rankProgress(s.points);
-  const streak = updateStreak();
-  const daily = getDaily();
-  const dailyPct = Math.min(100, Math.round(daily.count / DAILY_GOAL * 100));
-  const weakCount = Object.keys(getWeakWords()).length;
 
+  const dailyPct = Math.min(100, Math.round(daily.count / DAILY_GOAL * 100));
+  const weakCount = weakWords.size;
   render(`
     ${header()}
     <div class="container">
       <div class="profile-bar">
         <div>
-          <div class="name">${rank.emoji} ${s.name} さん</div>
+          <div class="name">${rank.emoji} ${profileLabel(s)}</div>
           <div class="rank-badge">${rank.name}</div>
         </div>
         <div class="progress-wrap">
@@ -477,16 +409,9 @@ function showHome() {
       </div>
 
       <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px">
-        <div style="flex:1;min-width:160px;background:white;border-radius:12px;padding:12px 16px;box-shadow:var(--shadow);display:flex;align-items:center;gap:10px">
-          <span style="font-size:1.6rem">🔥</span>
-          <div>
-            <div style="font-weight:800;font-size:1.1rem">連続 ${streak} 日</div>
-            <div style="font-size:.75rem;color:var(--muted)">毎日続けよう！</div>
-          </div>
-        </div>
         <div style="flex:2;min-width:220px;background:white;border-radius:12px;padding:12px 16px;box-shadow:var(--shadow)">
           <div style="display:flex;justify-content:space-between;font-size:.85rem;margin-bottom:6px">
-            <span style="font-weight:700">🎯 今日のミッション：${DAILY_GOAL}問正解</span>
+            <span style="font-weight:700">🎯 この回のミッション：${DAILY_GOAL}問正解</span>
             <span style="color:${daily.rewarded ? 'var(--success)' : 'var(--muted)'};font-weight:700">
               ${daily.rewarded ? `達成！ +${DAILY_BONUS}pt 🎉` : `${daily.count} / ${DAILY_GOAL}`}
             </span>
@@ -497,50 +422,50 @@ function showHome() {
 
       <h3 style="margin-bottom:14px;color:var(--muted)">何をやる？</h3>
       <div class="menu-grid">
-        <div class="menu-card" onclick="showLessonSelect('typing-hint')">
+        <div class="menu-card" data-click="showLessonSelect" data-arg="typing-hint">
           <div class="icon">✏️</div>
           <h3>タイピング練習</h3>
           <p>頭文字を見ながら英単語を打とう</p>
         </div>
-        <div class="menu-card" onclick="showLessonSelect('typing')">
+        <div class="menu-card" data-click="showLessonSelect" data-arg="typing">
           <div class="icon">⌨️</div>
           <h3>タイピング実践</h3>
           <p>ヒントなしで英単語を打とう</p>
         </div>
-        <div class="menu-card" onclick="showLessonSelect('quiz')">
+        <div class="menu-card" data-click="showLessonSelect" data-arg="quiz">
           <div class="icon">🧠</div>
           <h3>ミニテスト</h3>
           <p>4択で意味を当てよう</p>
         </div>
-        <div class="menu-card" onclick="showLessonSelect('shooter')">
+        <div class="menu-card" data-click="showLessonSelect" data-arg="shooter">
           <div class="icon">🎯</div>
           <h3>ワードシューター</h3>
           <p>飛んでくる英単語を撃ち抜け！</p>
         </div>
-        <div class="menu-card" onclick="showLessonSelect('memory')">
+        <div class="menu-card" data-click="showLessonSelect" data-arg="memory">
           <div class="icon">🎴</div>
           <h3>神経衰弱</h3>
           <p>英語と日本語をマッチさせよう</p>
         </div>
-        <div class="menu-card" onclick="showLessonSelect('pop')">
+        <div class="menu-card" data-click="showLessonSelect" data-arg="pop">
           <div class="icon">🃏</div>
           <h3>POP ゲーム</h3>
           <p>グループで遊べるカードゲーム</p>
         </div>
-        <div class="menu-card" onclick="startPattern()">
+        <div class="menu-card" data-click="startPattern">
           <div class="icon">🧩</div>
           <h3>文型パズル</h3>
           <p>カードを並べて英文の「型」を作ろう</p>
         </div>
-        <div class="menu-card" onclick="showWeakMenu()" style="${weakCount > 0 ? 'border:2px solid #fca5a5' : ''}">
+        <div class="menu-card" data-click="showWeakMenu" style="${weakCount > 0 ? 'border:2px solid #fca5a5' : ''}">
           <div class="icon">💪</div>
           <h3>苦手な単語だけ練習</h3>
           <p>${weakCount > 0 ? `まちがえた ${weakCount}語 をやっつけよう！` : 'まちがえた単語がここにたまるよ'}</p>
         </div>
-        <div class="menu-card" onclick="showRanking()">
+        <div class="menu-card" data-click="showMyRecords">
           <div class="icon">🏆</div>
-          <h3>ランキング</h3>
-          <p>みんなのポイントを見る</p>
+          <h3>この回の記録</h3>
+          <p>自分のポイントと自己ベストを見る</p>
         </div>
       </div>
     </div>
@@ -574,13 +499,13 @@ function showLessonSelect(type) {
         <div class="form-group">
           <label>レッスン</label>
           <div class="select-grid">
-            ${CONFIG.lessons.map(l => `<button class="select-btn" onclick="toggleLesson('${l}',this)">${l}</button>`).join('')}
+            ${CONFIG.lessons.map(l => `<button class="select-btn" data-click="toggleLesson" data-arg="${escapeHtml(l)}">${l}</button>`).join('')}
           </div>
         </div>
         <div id="lesson-count" style="text-align:center;color:var(--muted);font-size:.85rem;margin-bottom:12px"></div>
         <div style="display:flex;gap:10px">
-          <button class="btn-secondary" style="flex:1" onclick="showHome()">← 戻る</button>
-          <button class="btn-primary" style="flex:2" onclick="startActivity()">スタート！</button>
+          <button class="btn-secondary" style="flex:1" data-click="showHome">← 戻る</button>
+          <button class="btn-primary" style="flex:2" data-click="startActivity">スタート！</button>
         </div>
         <p id="lesson-error" style="color:#ef4444;margin-top:10px;font-size:.9rem;min-height:18px"></p>
       </div>
@@ -630,8 +555,8 @@ window.startActivity = async () => {
       <div class="container" style="max-width:520px">
         <div class="card" style="border-left:4px solid #ef4444">
           <h3 style="color:#ef4444">エラーが発生しました</h3>
-          <p style="font-family:monospace;font-size:.85rem;background:#f1f5f9;padding:12px;border-radius:8px;margin:12px 0;word-break:break-all">${msg}</p>
-          <button class="btn-primary" onclick="showHome()">ホームへ戻る</button>
+          <p style="font-family:monospace;font-size:.85rem;background:#f1f5f9;padding:12px;border-radius:8px;margin:12px 0;word-break:break-all">${escapeHtml(msg)}</p>
+          <button class="btn-primary" data-click="showHome">ホームへ戻る</button>
         </div>
       </div>
     `);
@@ -678,19 +603,19 @@ function renderTyping() {
           <div class="progress-fill" style="width:${pct}%"></div>
         </div>
         <div class="word-display">
-          <div class="word-ja">${word.ja}</div>
+          <div class="word-ja">${escapeHtml(word.ja)}</div>
           <div class="word-hint" id="hint-area"></div>
         </div>
         <div class="typing-feedback" id="feedback"></div>
         <div class="typing-input-wrap">
           <input class="typing-input" id="type-input" type="text"
             placeholder="英語でタイプしてね" autocomplete="off" autocorrect="off"
-            spellcheck="false" oninput="checkTyping()" onkeydown="handleTypingKey(event)">
+            spellcheck="false" data-input="checkTyping" data-keydown="handleTypingKey">
         </div>
         <div style="display:flex;gap:10px;justify-content:center">
-          <button class="btn-secondary btn-sm" onclick="showHint()">ヒント</button>
-          <button class="btn-secondary btn-sm" onclick="skipWord()">スキップ</button>
-          <button class="btn-secondary btn-sm" onclick="showHome()">やめる</button>
+          <button class="btn-secondary btn-sm" data-click="showHint">ヒント</button>
+          <button class="btn-secondary btn-sm" data-click="skipWord">スキップ</button>
+          <button class="btn-secondary btn-sm" data-click="showHome">やめる</button>
         </div>
       </div>
     </div>
@@ -790,8 +715,8 @@ async function showTypingResult() {
       <div class="pts-earned">+${ts.correct * CONFIG.points.typingCorrect + bonus} pt</div>
       <p style="color:var(--muted);font-size:.85rem;margin-bottom:20px">合計 ${state.student.points} pt</p>
       <div style="display:flex;gap:10px">
-        <button class="btn-secondary" onclick="showLessonSelect('typing')">もう一度</button>
-        <button class="btn-primary" onclick="showHome()">ホームへ</button>
+        <button class="btn-secondary" data-click="showLessonSelect" data-arg="typing">もう一度</button>
+        <button class="btn-primary" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
@@ -826,11 +751,11 @@ function buildWordColorHTML(word, typed) {
   return word.en.split('').map((ch, i) => {
     if (i < typed.length) {
       const ok = typed[i].toLowerCase() === ch.toLowerCase();
-      return `<span style="color:${ok ? '#94a3b8' : '#ef4444'}">${ch}</span>`;
+      return `<span style="color:${ok ? '#94a3b8' : '#ef4444'}">${escapeHtml(ch)}</span>`;
     } else if (i === typed.length) {
-      return `<span style="color:#f97316;font-weight:900;text-decoration:underline">${ch}</span>`;
+      return `<span style="color:#f97316;font-weight:900;text-decoration:underline">${escapeHtml(ch)}</span>`;
     } else {
-      return `<span style="color:#1e293b">${ch}</span>`;
+      return `<span style="color:#1e293b">${escapeHtml(ch)}</span>`;
     }
   }).join(' ');
 }
@@ -840,7 +765,7 @@ function buildTypedRowHTML(word, typed) {
   if (!typed) return '<span style="color:#94a3b8;font-style:italic">ここに入力してね</span>';
   const spans = typed.split('').map((ch, i) => {
     const ok = word && i < word.en.length && ch.toLowerCase() === word.en[i].toLowerCase();
-    return `<span style="color:${ok ? '#1e293b' : '#ef4444'};font-weight:700">${ch}</span>`;
+    return `<span style="color:${ok ? '#1e293b' : '#ef4444'};font-weight:700">${escapeHtml(ch)}</span>`;
   }).join(' ');
   return `${spans}<span class="th-cursor">|</span>`;
 }
@@ -1022,28 +947,28 @@ function renderTypingHint() {
         font-size: .8rem; cursor: pointer; padding: 6px 10px;
       }
     </style>
-    <div class="th-wrap" onclick="document.getElementById('type-input')?.focus()">
+    <div class="th-wrap" data-click="focusTyping">
       <div class="th-header">
         <div class="th-counter" id="th-progress">${ts.index + 1}/${ts.list.length}</div>
         <div style="display:flex;gap:8px;align-items:center;flex-direction:column">
           <div class="th-counter" id="th-timer" style="font-size:1.5rem">${formatMemTime(Date.now() - ts.startTime)}</div>
           <div style="display:flex;gap:8px">
-            <button class="th-skip" onclick="skipTypingHint()">スキップ</button>
-            <button class="th-quit" onclick="showHome()">✕</button>
+            <button class="th-skip" data-click="skipTypingHint">スキップ</button>
+            <button class="th-quit" data-click="showHome">✕</button>
           </div>
         </div>
         <div class="th-counter" id="th-correct">${ts.correct}</div>
       </div>
       <div class="th-card">
         <div class="th-word-color" id="word-color-area" style="${wordFitStyle(word)}">${buildWordColorHTML(word, currentTyped)}</div>
-        <div class="th-word-ja" id="word-ja-area">${word.ja}</div>
+        <div class="th-word-ja" id="word-ja-area">${escapeHtml(word.ja)}</div>
         <div class="th-typed-row" id="typed-row-area">${buildTypedRowHTML(word, currentTyped)}</div>
       </div>
       <div class="th-input-area">
         <input id="type-input" type="text" inputmode="latin"
           autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
           placeholder="ここをタップして入力"
-          oninput="checkTypingHint()" onkeydown="handleTypingHintKey(event)">
+          data-input="checkTypingHint" data-keydown="handleTypingHintKey">
       </div>
       <div class="th-keyboard" id="keyboard-area">
         ${buildKeyboardHTML(word, currentTyped)}
@@ -1173,10 +1098,10 @@ window.handleTypingHintKey = (e) => {
   const typedRowArea  = document.getElementById('typed-row-area');
   if (wordColorArea) {
     wordColorArea.innerHTML = word.en.split('')
-      .map(ch => `<span style="color:#1e293b">${ch}</span>`).join(' ');
+      .map(ch => `<span style="color:#1e293b">${escapeHtml(ch)}</span>`).join(' ');
   }
   if (typedRowArea) {
-    typedRowArea.innerHTML = `<span style="color:#ef4444;font-weight:800">正解: ${word.en}</span>`;
+    typedRowArea.innerHTML = `<span style="color:#ef4444;font-weight:800">正解: ${escapeHtml(word.en)}</span>`;
   }
 
   setTimeout(() => advanceTypingHint(), 1600);
@@ -1210,35 +1135,12 @@ async function showTypingHintResult() {
     ${header()}
     <div class="container" style="max-width:520px;padding-top:32px;text-align:center">
       <div style="font-size:3rem">✏️</div>
-      <p style="color:var(--muted);margin-top:12px">記録を保存中…</p>
+      <p style="color:var(--muted);margin-top:12px">結果を計算中…</p>
     </div>
   `);
 
-  // 記録保存＆ランキング取得（memoryRecordsを共用・kind:'typing'で区別）
-  let records = [];
-  try {
-    await F.addDoc(F.collection(db, 'memoryRecords'), {
-      kind: 'typing',
-      studentId: s.id, name: s.name, grade: s.grade, class: s.class,
-      lesson: ts.lesson, words: nWords, correct: ts.correct,
-      timeSec, createdAt: Date.now(),
-    });
-    const snap = await F.getDocs(F.collection(db, 'memoryRecords'));
-    // 同じレッスン（の組み合わせ）に取り組んだ記録だけでランキング
-    const all = snap.docs.map(d => d.data())
-      .filter(r => r.kind === 'typing' && r.words > 0 && r.lesson === ts.lesson);
-    // 生徒ごとにベスト（1語あたり平均が最小）だけ残す
-    const bestMap = {};
-    all.forEach(r => {
-      const per = r.timeSec / r.words;
-      if (!bestMap[r.studentId] || per < bestMap[r.studentId].timeSec / bestMap[r.studentId].words) {
-        bestMap[r.studentId] = r;
-      }
-    });
-    records = Object.values(bestMap).sort((a, b) => a.timeSec / a.words - b.timeSec / b.words);
-  } catch(e) { /* ランキング表示は諦めて結果だけ出す */ }
 
-  const myRank = records.findIndex(r => r.studentId === s.id) + 1;
+  const record = savePersonalBest('typing', { timeSec, total: nWords, correct: ts.correct });
   const perWord = (timeSec / nWords).toFixed(1);
 
   render(`
@@ -1253,34 +1155,11 @@ async function showTypingHintResult() {
         ${skips > 0 ? `<p style="color:#ef4444;font-weight:700;font-size:.9rem;margin-bottom:8px">⏱ スキップ ${skips}回 → +${skips * 3}分 加算（実タイム ${formatMemTime(rawSec * 1000)}）</p>` : ''}
         ${bonus > 0 ? `<p style="color:var(--accent);font-weight:700">パーフェクトボーナス +${bonus}pt 🎉</p>` : ''}
         <div class="pts-earned">+${ts.correct * CONFIG.points.typingCorrect + bonus} pt</div>
-        ${myRank > 0 ? `<p style="font-weight:800;color:#1d4ed8;font-size:1.1rem;margin-top:8px">🏅 このレッスンで ${myRank}位！</p>` : ''}
+        ${personalBestLine(record, '自己ベスト（1語平均）', true)}
       </div>
-
-      ${records.length > 0 ? `
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px">
-        <div style="padding:14px 16px 6px"><h3 style="color:#1d4ed8">⚡ ${ts.lesson} ランキング TOP10</h3>
-        <p style="font-size:.78rem;color:var(--muted)">同じレッスンに取り組んだ人の中で、1語平均タイムの速い順</p></div>
-        <table class="ranking-table">
-          <thead><tr><th>順位</th><th>名前</th><th>学年・組</th><th>語数</th><th>タイム</th><th>1語平均</th></tr></thead>
-          <tbody>
-            ${records.slice(0, 10).map((r, i) => {
-              const isMe = r.studentId === s.id;
-              return `<tr style="${isMe ? 'background:#eff6ff;font-weight:700' : ''}">
-                <td class="rank-no">${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : i + 1}</td>
-                <td>${r.name}${isMe ? ' 👈' : ''}</td>
-                <td>${r.grade} ${r.class}</td>
-                <td>${r.words}</td>
-                <td>${formatMemTime(r.timeSec * 1000)}</td>
-                <td>${(r.timeSec / r.words).toFixed(1)}秒</td>
-              </tr>`;
-            }).join('')}
-          </tbody>
-        </table>
-      </div>` : ''}
-
       <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" onclick="showLessonSelect('typing-hint')">もう一度</button>
-        <button class="btn-primary" style="flex:1" onclick="showHome()">ホームへ</button>
+        <button class="btn-secondary" style="flex:1" data-click="showLessonSelect" data-arg="typing-hint">もう一度</button>
+        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
@@ -1308,7 +1187,7 @@ function renderQuiz() {
   const others = shuffle(qs.list.filter(w => w.ja !== word.ja)).slice(0, 3).map(w => w.ja);
   const choices = shuffle([word.ja, ...others]);
   const pct = Math.round((qs.index / qs.list.length) * 100);
-  const attr = s => String(s).replace(/"/g, '&quot;');
+  const attr = escapeHtml;
 
   render(`
     ${header()}
@@ -1322,11 +1201,11 @@ function renderQuiz() {
       </div>
       <div class="quiz-question">
         <p style="color:var(--muted);margin-bottom:8px">意味は？</p>
-        <div class="q-word">${word.en}</div>
+        <div class="q-word">${escapeHtml(word.en)}</div>
       </div>
       <div class="quiz-choices">
-        ${choices.map((c, i) => `<button class="choice-btn" data-idx="${i}" data-ja="${attr(c)}" onclick="answerQuiz(this)">
-          <span style="display:inline-block;min-width:22px;height:22px;line-height:22px;border-radius:6px;background:#ede9fe;color:#7c3aed;font-size:.8rem;margin-right:8px">${i + 1}</span>${c}</button>`).join('')}
+        ${choices.map((c, i) => `<button class="choice-btn" data-idx="${i}" data-ja="${attr(c)}" data-click="answerQuiz">
+          <span style="display:inline-block;min-width:22px;height:22px;line-height:22px;border-radius:6px;background:#ede9fe;color:#7c3aed;font-size:.8rem;margin-right:8px">${i + 1}</span>${escapeHtml(c)}</button>`).join('')}
       </div>
       <div id="quiz-feedback" style="text-align:center;font-weight:700;min-height:28px;margin-bottom:12px;font-size:1.05rem"></div>
       <p style="text-align:center;color:var(--muted);font-size:.8rem">キーボードの 1〜4 でも答えられるよ</p>
@@ -1407,58 +1286,33 @@ async function showQuizResult() {
       <div class="pts-earned">+${qs.correct * CONFIG.points.quizCorrect + bonus} pt</div>
       <p style="color:var(--muted);font-size:.85rem;margin-bottom:20px">合計 ${state.student.points} pt</p>
       <div style="display:flex;gap:10px">
-        <button class="btn-secondary" onclick="showLessonSelect('quiz')">もう一度</button>
-        <button class="btn-primary" onclick="showHome()">ホームへ</button>
+        <button class="btn-secondary" data-click="showLessonSelect" data-arg="quiz">もう一度</button>
+        <button class="btn-primary" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
 }
 
-// --- ランキング ---
-async function showRanking(scope = 'class') {
-  state.screen = 'ranking';
-  render(`${header()}<div class="container"><p style="color:var(--muted)">読み込み中…</p></div>`);
-  let students = await getAllStudents();
-  const me = state.student;
-  if (scope === 'class' && me) {
-    students = students.filter(s => s.grade === me.grade && s.class === me.class);
-  }
-  const myRank = students.findIndex(s => s.id === me?.id) + 1;
-  const tabBtn = (sc, label) => `<button class="btn-${scope === sc ? 'primary' : 'secondary'} btn-sm" onclick="showRanking('${sc}')">${label}</button>`;
-
+// --- 自分の記録 ---
+function showMyRecords() {
+  const student = state.student;
+  if (!student) return;
+  state.screen = 'records';
+  const labels = { typing: 'タイピング（1語平均）', memory: '神経衰弱', pattern: '文型パズル' };
+  const bests = [...personalBests].map(([kind, record]) => personalBestLine(record, labels[kind], kind === 'typing'));
   render(`
     ${header()}
-    <div class="container">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
-        <h2>🏆 ランキング</h2>
-        <button class="btn-secondary btn-sm" onclick="showHome()">← 戻る</button>
-      </div>
-      <div style="display:flex;gap:8px;margin-bottom:14px">
-        ${tabBtn('class', `👥 ${me ? me.grade + ' ' + me.class : 'クラス'}内`)}
-        ${tabBtn('all', '🌏 全体')}
-      </div>
-      ${myRank > 0 ? `<p style="margin-bottom:12px;color:var(--primary);font-weight:600">あなたは ${myRank} 位！</p>` : ''}
-      <div class="card" style="padding:0;overflow:hidden">
-        <table class="ranking-table">
-          <thead><tr><th>順位</th><th>名前</th><th>ランク</th><th>ポイント</th></tr></thead>
-          <tbody>
-            ${students.map((s, i) => {
-              const rank = getRank(s.points);
-              const isMe = s.id === state.student?.id;
-              return `<tr style="${isMe ? 'background:#eff6ff !important;font-weight:700' : ''}">
-                <td class="rank-no">${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `${i + 1}`}</td>
-                <td>${s.name}${isMe ? ' 👈' : ''}</td>
-                <td>${rank.emoji} ${rank.name}</td>
-                <td>${s.points} pt</td>
-              </tr>`;
-            }).join('')}
-          </tbody>
-        </table>
+    <div class="container" style="max-width:520px">
+      <div class="card">
+        <h2>🏅 この回の記録</h2>
+        <p>${profileLabel(student)} ／ ${student.points} pt</p>
+        ${bests.join('') || '<p>自己ベストの記録はまだありません。</p>'}
+        <p>ポイントと練習記録は、画面を閉じると消えます。</p>
+        <button class="btn-secondary" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
 }
-
 // ===== ワードシューター（1問ずつ方式・西部劇テーマ） =====
 const SHOOTER_LIVES        = 3;
 const SHOOTER_TOTAL_TARGETS = 9; // 画面に並ぶ的の総数（3列×3行）
@@ -1531,7 +1385,7 @@ function buildShooterUI() {
           <div id="sh-timer" style="font-size:1.8rem;font-weight:900;color:white;
             text-shadow:0 2px 6px rgba(0,0,0,.6);min-width:44px"></div>
         </div>
-        <button onclick="stopShooter()" style="background:rgba(255,255,255,.2);color:white;
+        <button data-click="stopShooter" style="background:rgba(255,255,255,.2);color:white;
           border:2px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 14px;
           font-size:.85rem;cursor:pointer">終了</button>
       </div>
@@ -1850,8 +1704,8 @@ async function endShooter() {
       <div class="pts-earned">+${pts} pt</div>
       <p style="color:var(--muted);font-size:.85rem;margin-bottom:20px">合計 ${state.student.points} pt</p>
       <div style="display:flex;gap:10px">
-        <button class="btn-secondary" onclick="showLessonSelect('shooter')">もう一度</button>
-        <button class="btn-primary" onclick="showHome()">ホームへ</button>
+        <button class="btn-secondary" data-click="showLessonSelect" data-arg="shooter">もう一度</button>
+        <button class="btn-primary" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
@@ -1951,16 +1805,16 @@ function renderMemory() {
       <!-- 英語・日本語混合グリッド -->
       <div class="mem-grid">
         ${ms.allCards.map(card => `
-          <div onclick="selectMemCard('${card.id}')"
+          <div data-click="selectMemCard" data-arg="${escapeHtml(card.id)}"
             class="mem-card mem-${card.type}"
             style="${cardStyle(card)}">
-            ${card.text}
+            ${escapeHtml(card.text)}
           </div>
         `).join('')}
       </div>
 
       <div style="text-align:center;margin-top:14px">
-        <button class="btn-secondary btn-sm" onclick="quitMemory()">やめる</button>
+        <button class="btn-secondary btn-sm" data-click="quitMemory">やめる</button>
       </div>
     </div>
   `);
@@ -2045,62 +1899,18 @@ async function showMemoryResult(timeMs) {
     ${header()}
     <div class="container" style="max-width:520px;padding-top:32px;text-align:center">
       <div style="font-size:3rem">🎴</div>
-      <p style="color:var(--muted);margin-top:12px">記録を保存中…</p>
+      <p style="color:var(--muted);margin-top:12px">結果を計算中…</p>
     </div>
   `);
 
-  // Firestoreに記録を保存・ポイント付与（エラーが出ても画面が止まらないようtry/catch）
+
   const pts = CONFIG.points.memoryComplete + Math.max(0, total * CONFIG.points.memoryMatch - ms.misses * 2);
-  let allRecords = [];
+  addPoints(s.id, pts);
+  let record;
   try {
-    await F.addDoc(F.collection(db, 'memoryRecords'), {
-      studentId: s.id,
-      name: s.name,
-      grade: s.grade,
-      class: s.class,
-      lesson: ms.lesson,
-      timeSec,
-      misses: ms.misses,
-      createdAt: Date.now(),
-    });
-    await addPoints(state.student.id, pts);
-
-    // ランキング取得（全体 - フィルタなし、全学年・全組・全レッスン）
-    const snap = await F.getDocs(F.collection(db, 'memoryRecords'));
-    allRecords = snap.docs.map(d => d.data()).filter(r => !r.kind); // 神経衰弱の記録のみ（typing/pattern除外）
-  } catch(e) {
-    // エラー内容を結果画面に一時表示して原因特定
-    render(`
-      ${header()}
-      <div class="container" style="max-width:520px">
-        <div class="card" style="border-left:4px solid #ef4444">
-          <h3 style="color:#ef4444">保存エラー（先生に見せてください）</h3>
-          <p style="font-family:monospace;font-size:.8rem;background:#f1f5f9;padding:12px;border-radius:8px;word-break:break-all">${e?.message || String(e)}</p>
-          <div style="margin-top:16px;background:#ecfdf5;border-radius:8px;padding:12px">
-            <p style="font-size:.9rem;color:#065f46">タイム: <strong>${timeStr}</strong>　ミス: <strong>${ms.misses}回</strong>　+${pts}pt</p>
-          </div>
-          <div style="display:flex;gap:10px;margin-top:16px">
-            <button class="btn-secondary" style="flex:1" onclick="showLessonSelect('memory')">もう一度</button>
-            <button class="btn-primary" style="flex:1" onclick="showHome()">ホームへ</button>
-          </div>
-        </div>
-      </div>
-    `);
-    return;
-  }
-
-  // 生徒ごとに最速タイムだけ残す
-  const bestMap = {};
-  allRecords.forEach(r => {
-    if (!bestMap[r.studentId] || r.timeSec < bestMap[r.studentId].timeSec) {
-      bestMap[r.studentId] = r;
-    }
-  });
-  const records = Object.values(bestMap).sort((a, b) => a.timeSec - b.timeSec);
-
-  // 自分の順位
-  const myRank = records.findIndex(r => r.studentId === s.id) + 1;
-  const isNewRecord = myRank === 1;
+    record = savePersonalBest('memory', { timeSec, total, misses: ms.misses });
+  } catch {}
+  if (state.student !== s || state.screen !== 'memory') return;
 
   render(`
     ${header()}
@@ -2121,43 +1931,12 @@ async function showMemoryResult(timeMs) {
           <div style="font-size:.9rem;color:var(--muted);margin-top:4px">ミス ${ms.misses} 回</div>
         </div>
 
-        ${isNewRecord
-          ? `<div style="font-size:1.2rem;font-weight:800;color:#f59e0b;margin-bottom:8px">🥇 このクラスで1位！</div>`
-          : `<div style="font-size:1rem;color:var(--muted);margin-bottom:8px">${myRank} 位 / ${records.length} 人中</div>`
-        }
+        ${personalBestLine(record, '自己ベスト')}
         <div style="font-size:1.8rem;font-weight:800;color:var(--accent)">+${pts} pt</div>
       </div>
-
-      <!-- タイムランキング -->
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:20px">
-        <div style="background:#0891b2;color:white;padding:12px 16px;font-weight:700;font-size:1rem">
-          ⏱️ 神経衰弱 タイムランキング TOP10（全体）
-        </div>
-        <table class="ranking-table">
-          <thead>
-            <tr><th>順位</th><th>名前</th><th>学年・組</th><th>レッスン</th><th>タイム</th><th>ミス</th></tr>
-          </thead>
-          <tbody>
-            ${records.slice(0, 10).map((r, i) => {
-              const isMe = r.studentId === s.id;
-              return `<tr style="${isMe ? 'background:#e0f2fe !important;font-weight:700' : ''}">
-                <td class="rank-no">${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `${i + 1}`}</td>
-                <td>${r.name}${isMe ? ' 👈' : ''}</td>
-                <td style="font-size:.75rem;color:var(--muted)">${r.grade || ''} ${r.class || ''}</td>
-                <td style="font-size:.75rem;color:var(--muted)">${r.lesson || ''}</td>
-                <td style="font-variant-numeric:tabular-nums;font-weight:600;color:#0891b2">
-                  ${formatMemTime(r.timeSec * 1000)}</td>
-                <td style="color:${r.misses === 0 ? 'var(--success)' : 'var(--muted)'}">
-                  ${r.misses === 0 ? '✨ 0' : r.misses}</td>
-              </tr>`;
-            }).join('')}
-          </tbody>
-        </table>
-      </div>
-
       <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" onclick="showLessonSelect('memory')">もう一度</button>
-        <button class="btn-primary" style="flex:1" onclick="showHome()">ホームへ</button>
+        <button class="btn-secondary" style="flex:1" data-click="showLessonSelect" data-arg="memory">もう一度</button>
+        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
@@ -2175,14 +1954,9 @@ function showPOPSetup(words) {
     <div class="container" style="max-width:520px">
       <div class="card">
         <h2 style="color:#e11d48;margin-bottom:4px">🃏 POP ゲーム</h2>
-        <p style="color:var(--muted);margin-bottom:20px">プレイヤーの名前を入力してね（2〜5人）</p>
-        <div id="player-inputs">
-          ${[1,2,3,4,5].map(i => `
-            <div class="form-group" style="margin-bottom:12px">
-              <label>プレイヤー ${i} ${i <= 2 ? '（必須）' : '（任意）'}</label>
-              <input type="text" id="player-${i}" placeholder="${i <= 2 ? '名前を入力' : '参加しない場合は空欄'}" maxlength="10">
-            </div>
-          `).join('')}
+        <div class="form-group">
+          <label for="player-count">プレイヤーの人数</label>
+          <select id="player-count">${options([2, 3, 4, 5])}</select>
         </div>
         <div class="note" style="background:#fff1f2;border-color:#e11d48;margin-bottom:16px">
           <p style="color:#9f1239;font-size:.85rem">
@@ -2194,8 +1968,8 @@ function showPOPSetup(words) {
           </p>
         </div>
         <div style="display:flex;gap:10px">
-          <button class="btn-secondary" style="flex:1" onclick="showLessonSelect('pop')">← 戻る</button>
-          <button class="btn-primary" style="flex:2" onclick="startPOP()">ゲームスタート！🃏</button>
+          <button class="btn-secondary" style="flex:1" data-click="showLessonSelect" data-arg="pop">← 戻る</button>
+          <button class="btn-primary" style="flex:2" data-click="startPOP">ゲームスタート！🃏</button>
         </div>
         <p id="pop-setup-error" style="color:#ef4444;margin-top:10px;font-size:.9rem;min-height:18px"></p>
       </div>
@@ -2204,16 +1978,9 @@ function showPOPSetup(words) {
 }
 
 window.startPOP = () => {
-  const players = [];
-  for (let i = 1; i <= 5; i++) {
-    const val = document.getElementById(`player-${i}`)?.value.trim();
-    if (val) players.push({ name: val, cards: [], canRead: 0 });
-  }
-  if (players.length < 2) {
-    document.getElementById('pop-setup-error').textContent = '2人以上の名前を入力してください';
-    return;
-  }
-
+  const count = Number(document.getElementById('player-count')?.value);
+  if (![2, 3, 4, 5].includes(count)) return;
+  const players = Array.from({ length: count }, (_, i) => ({ name: 'プレイヤー ' + (i + 1), cards: [], canRead: 0 }));
   // デッキ作成：単語カード＋POPカード
   const wordCards = shuffle(state.popWords).map(w => ({ type: 'word', en: w.en, ja: w.ja }));
   const popCards  = Array.from({ length: POP_COUNT }, () => ({ type: 'pop' }));
@@ -2308,14 +2075,14 @@ function renderPOP() {
             ${player.name} さんの番！
           </p>
           <div style="font-size:5rem;margin-bottom:8px">🂠</div>
-          <button class="btn-primary" style="background:linear-gradient(135deg,#e11d48,#be123c);font-size:1.1rem;padding:14px 32px" onclick="drawCard()">
+          <button class="btn-primary" style="background:linear-gradient(135deg,#e11d48,#be123c);font-size:1.1rem;padding:14px 32px" data-click="drawCard">
             カードを引く！
           </button>
         ` : ps.drawnCard.type === 'pop' ? `
           <div style="font-size:4rem;animation:popIn .4s cubic-bezier(.34,1.56,.64,1)">💥</div>
           <div style="font-size:2rem;font-weight:900;color:#e11d48;margin:8px 0">POP！！</div>
           <p style="color:#be185d;font-weight:600;margin-bottom:16px">${player.name} さんの手持ちカードが没収！</p>
-          <button class="btn-primary" style="background:linear-gradient(135deg,#e11d48,#be123c)" onclick="resolvePOP()">OK</button>
+          <button class="btn-primary" style="background:linear-gradient(135deg,#e11d48,#be123c)" data-click="resolvePOP">OK</button>
         ` : `
           <p style="color:var(--muted);margin-bottom:8px;font-size:.9rem">${player.name} さんが引いたカード</p>
           <div style="display:flex;align-items:center;justify-content:center;gap:6px;margin-bottom:8px">
@@ -2323,21 +2090,21 @@ function renderPOP() {
             <span id="pop-timer" style="font-size:1.8rem;font-weight:900;color:#be185d;font-variant-numeric:tabular-nums">${POP_TIME_LIMIT}</span>
             <span style="font-size:.85rem;color:var(--muted)">秒以内にジャッジ！</span>
           </div>
-          <div style="font-size:2.6rem;font-weight:900;letter-spacing:2px;color:#1e293b;margin-bottom:20px">${ps.drawnCard.en}</div>
+          <div style="font-size:2.6rem;font-weight:900;letter-spacing:2px;color:#1e293b;margin-bottom:20px">${escapeHtml(ps.drawnCard.en)}</div>
           <p style="color:#be185d;font-size:.9rem;margin-bottom:16px">読めるか確認してから発音を聞いてみよう！</p>
-          <button onclick="speakWord('${ps.drawnCard.en.replace(/'/g,"\\\'")}')"
+          <button data-click="speakWord" data-arg="${escapeHtml(ps.drawnCard.en)}"
             style="background:linear-gradient(135deg,#6366f1,#4f46e5);color:white;border:none;border-radius:12px;
             padding:12px 28px;font-size:1rem;font-weight:700;cursor:pointer;margin-bottom:20px;display:block;margin-left:auto;margin-right:auto">
             🔊 正解の発音
           </button>
           <div style="display:flex;gap:12px;justify-content:center">
-            <button class="btn-success" style="font-size:1rem;padding:12px 24px" onclick="cardResult(true)">✅ 読めた！</button>
-            <button class="btn-danger"  style="font-size:1rem;padding:12px 24px" onclick="cardResult(false)">❌ 読めなかった</button>
+            <button class="btn-success" style="font-size:1rem;padding:12px 24px" data-click="cardResult" data-arg="true">✅ 読めた！</button>
+            <button class="btn-danger"  style="font-size:1rem;padding:12px 24px" data-click="cardResult" data-arg="false">❌ 読めなかった</button>
           </div>
         `}
       </div>
 
-      <button class="btn-secondary btn-sm" onclick="if(confirm('ゲームを終了しますか？'))showPOPResult()">ゲームを終わらせる</button>
+      <button class="btn-secondary btn-sm" data-click="endPOP">ゲームを終わらせる</button>
     </div>
   `);
   // 単語カードが出ている間だけタイマー起動
@@ -2437,7 +2204,7 @@ function showPOPResult() {
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
             ${ps.practiceCards.map(c => `
               <div style="background:#fffbeb;border-radius:8px;padding:8px 12px;font-size:.9rem">
-                <strong>${c.en}</strong> <span style="color:var(--muted)">— ${c.ja}</span>
+                <strong>${escapeHtml(c.en)}</strong> <span style="color:var(--muted)">— ${escapeHtml(c.ja)}</span>
               </div>
             `).join('')}
           </div>
@@ -2445,8 +2212,8 @@ function showPOPResult() {
       ` : `<div class="card" style="text-align:center;margin-bottom:16px;color:var(--success)">🎉 全員全ての単語を読めました！</div>`}
 
       <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" onclick="showPOPSetup(state.popWords)">もう一度</button>
-        <button class="btn-primary" style="flex:1" onclick="showHome()">ホームへ</button>
+        <button class="btn-secondary" style="flex:1" data-click="restartPOP">もう一度</button>
+        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
@@ -2577,7 +2344,7 @@ function startPattern() {
     const nick = PATTERN_NICKNAME[mode];
     return `
     <button class="menu-card" style="text-align:center;cursor:pointer;border:none;width:100%"
-      onclick="patternMode('${mode}')">
+      data-click="patternMode" data-arg="${escapeHtml(mode)}">
       <div class="icon" style="font-size:1.6rem">${color}</div>
       ${nick ? `
         <div style="font-weight:800;font-size:1.02rem;color:var(--primary);margin:4px 0 2px">${nick.name}</div>
@@ -2592,7 +2359,7 @@ function startPattern() {
     <div class="container" style="max-width:720px">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
         <h2 style="color:var(--primary)">🧩 文型パズル</h2>
-        <button class="btn-secondary btn-sm" onclick="showHome()">← 戻る</button>
+        <button class="btn-secondary btn-sm" data-click="showHome">← 戻る</button>
       </div>
       <p style="color:var(--muted);margin-bottom:16px">学びたい「型」を選んでね。第1〜第5・ごちゃまぜは毎回ランダムに出題されます。</p>
       <div class="menu-grid">
@@ -2660,13 +2427,13 @@ function showPatternLessonSelect() {
         <div class="form-group">
           <label>レッスン</label>
           <div class="select-grid">
-            ${CONFIG.lessons.map(l => `<button class="select-btn" onclick="togglePatternLesson('${l}',this)">${l}</button>`).join('')}
+            ${CONFIG.lessons.map(l => `<button class="select-btn" data-click="togglePatternLesson" data-arg="${escapeHtml(l)}">${l}</button>`).join('')}
           </div>
         </div>
         <div id="pat-lesson-count" style="text-align:center;color:var(--muted);font-size:.85rem;margin-bottom:12px"></div>
         <div style="display:flex;gap:10px">
-          <button class="btn-secondary" style="flex:1" onclick="startPattern()">← 戻る</button>
-          <button class="btn-primary" style="flex:2" onclick="startPatternTextbook()">スタート！</button>
+          <button class="btn-secondary" style="flex:1" data-click="startPattern">← 戻る</button>
+          <button class="btn-primary" style="flex:2" data-click="startPatternTextbook">スタート！</button>
         </div>
         <p id="pat-lesson-error" style="color:#ef4444;margin-top:10px;font-size:.9rem;min-height:18px"></p>
       </div>
@@ -2724,8 +2491,8 @@ function renderPattern() {
 
   const cardHTML = (c) => {
     const dark = c.role === 'AUX';
-    return `<div class="pat-card" data-role="${c.role}" onclick="patternMove(this)"
-      style="background:${PAT_COLOR[c.role]};color:${dark ? '#1e293b' : 'white'};border-bottom:4px solid ${PAT_BORDER[c.role]}">${c.text}</div>`;
+    return `<div class="pat-card" data-role="${c.role}" data-click="patternMove"
+      style="background:${PAT_COLOR[c.role]};color:${dark ? '#1e293b' : 'white'};border-bottom:4px solid ${PAT_BORDER[c.role]}">${escapeHtml(c.text)}</div>`;
   };
   const legend = Object.keys(PAT_LABEL).map(r =>
     `<span style="display:inline-flex;align-items:center;gap:4px">
@@ -2759,8 +2526,8 @@ function renderPattern() {
         <span>✅ ${st.correct}</span>
       </div>
       <div class="pat-mission">
-        <div class="pat-badge">目標の型：${q.pattern}</div>
-        <div class="pat-hint">${q.hint}</div>
+        <div class="pat-badge">目標の型：${escapeHtml(q.pattern)}</div>
+        <div class="pat-hint">${escapeHtml(q.hint)}</div>
       </div>
       <div class="pat-legend">${legend}</div>
       <div class="pat-section">▼ 単語（タップで下へ移動）</div>
@@ -2769,8 +2536,8 @@ function renderPattern() {
       <div id="pat-zone" class="pat-zone"></div>
       <div id="pat-result" class="pat-result"></div>
       <div style="display:flex;gap:10px;justify-content:center">
-        <button class="btn-secondary btn-sm" onclick="renderPattern()">やり直す</button>
-        <button class="btn-secondary btn-sm" onclick="showHome()">やめる</button>
+        <button class="btn-secondary btn-sm" data-click="renderPattern">やり直す</button>
+        <button class="btn-secondary btn-sm" data-click="showHome">やめる</button>
       </div>
     </div>
   `);
@@ -2866,34 +2633,16 @@ async function showPatternResult() {
     ${header()}
     <div class="container" style="max-width:520px;padding-top:32px;text-align:center">
       <div style="font-size:3rem">🧩</div>
-      <p style="color:var(--muted);margin-top:12px">記録を保存中…</p>
+      <p style="color:var(--muted);margin-top:12px">結果を計算中…</p>
     </div>
   `);
 
-  // 記録保存＆同カテゴリのランキング取得（memoryRecords共用・kind:'pattern'）
-  let records = [];
-  try {
-    await F.addDoc(F.collection(db, 'memoryRecords'), {
-      kind: 'pattern',
-      mode: st.mode,
-      studentId: s.id, name: s.name, grade: s.grade, class: s.class,
-      questions: nQ, correct: st.correct,
-      timeSec, createdAt: Date.now(),
-    });
-    const snap = await F.getDocs(F.collection(db, 'memoryRecords'));
-    const all = snap.docs.map(d => d.data())
-      .filter(r => r.kind === 'pattern' && r.mode === st.mode && r.questions > 0);
-    // 生徒ごとに1巡の最速タイムだけ残す
-    const bestMap = {};
-    all.forEach(r => {
-      if (!bestMap[r.studentId] || r.timeSec < bestMap[r.studentId].timeSec) {
-        bestMap[r.studentId] = r;
-      }
-    });
-    records = Object.values(bestMap).sort((a, b) => a.timeSec - b.timeSec);
-  } catch(e) { /* ランキングは諦めて結果だけ表示 */ }
 
-  const myRank = records.findIndex(r => r.studentId === s.id) + 1;
+  let record;
+  try {
+    record = savePersonalBest('pattern', { timeSec, total: nQ, correct: st.correct });
+  } catch {}
+  if (state.student !== s || state.screen !== 'pattern') return;
   const nick = PATTERN_NICKNAME[st.mode];
 
   render(`
@@ -2909,36 +2658,12 @@ async function showPatternResult() {
         ${taps > 0 ? `<p style="color:#ef4444;font-weight:700;font-size:.9rem;margin-bottom:8px">⏱ まちがい ${taps}回 → +${penaltySec}秒 加算（実タイム ${formatMemTime(rawSec * 1000)}）</p>` : ''}
         ${perfect ? `<p style="color:var(--accent);font-weight:700">パーフェクト！ +${bonus}pt 🎉</p>` : ''}
         <div class="pts-earned">+${st.correct * CONFIG.points.patternCorrect + bonus} pt</div>
-        ${myRank > 0 ? `<p style="font-weight:800;color:#4338ca;font-size:1.1rem;margin-top:8px">🏅 このカテゴリで ${myRank}位！</p>` : ''}
+        ${personalBestLine(record, '自己ベスト')}
       </div>
-
-      ${records.length > 0 ? `
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px">
-        <div style="padding:14px 16px 6px">
-          <h3 style="color:#4338ca">⚡ ${modeLabel} ランキング TOP10</h3>
-          <p style="font-size:.78rem;color:var(--muted)">1巡のタイムで比較</p>
-        </div>
-        <table class="ranking-table">
-          <thead><tr><th>順位</th><th>名前</th><th>学年・組</th><th>問題数</th><th>タイム</th></tr></thead>
-          <tbody>
-            ${records.slice(0, 10).map((r, i) => {
-              const isMe = r.studentId === s.id;
-              return `<tr style="${isMe ? 'background:#eff6ff;font-weight:700' : ''}">
-                <td class="rank-no">${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : i + 1}</td>
-                <td>${r.name}${isMe ? ' 👈' : ''}</td>
-                <td>${r.grade} ${r.class}</td>
-                <td>${r.questions}</td>
-                <td>${formatMemTime(r.timeSec * 1000)}</td>
-              </tr>`;
-            }).join('')}
-          </tbody>
-        </table>
-      </div>` : ''}
-
       <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" onclick="patternMode('${st.mode}')">もう一度</button>
-        <button class="btn-secondary" style="flex:1" onclick="startPattern()">型を選び直す</button>
-        <button class="btn-primary" style="flex:1" onclick="showHome()">ホームへ</button>
+        <button class="btn-secondary" style="flex:1" data-click="patternMode" data-arg="${escapeHtml(st.mode)}">もう一度</button>
+        <button class="btn-secondary" style="flex:1" data-click="startPattern">型を選び直す</button>
+        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
       </div>
     </div>
   `);
@@ -2949,13 +2674,13 @@ function showRankUp(rank) {
   const el = document.createElement('div');
   el.className = 'rankup-popup';
   el.innerHTML = `
-    <div class="overlay" onclick="this.parentElement.remove()"></div>
+    <div class="overlay" data-click="dismissPopup"></div>
     <div class="rankup-inner">
       <div class="big-emoji">${rank.emoji}</div>
       <h2>ランクアップ！</h2>
       <p style="font-size:1.2rem;font-weight:700;margin:8px 0">${rank.name} になったよ！</p>
       <p style="color:var(--muted);margin-bottom:20px">おめでとう🎉</p>
-      <button class="btn-primary" onclick="this.closest('.rankup-popup').remove()">やったー！</button>
+      <button class="btn-primary" data-click="dismissPopup">やったー！</button>
     </div>
   `;
   document.body.appendChild(el);
@@ -2964,15 +2689,16 @@ function showRankUp(rank) {
 // --- 先生ダッシュボード ---
 function showTeacher() {
   state.screen = 'teacher';
-  renderTeacher();
+  return renderTeacher();
 }
 
 async function renderTeacher() {
+  if (state.role !== 'teacher') return;
   const tab = state.teacherTab;
   const header = `
     <div class="header" style="background:linear-gradient(135deg,#7c3aed,#9333ea)">
       <h1>👩‍🏫 先生ダッシュボード</h1>
-      <button class="btn-secondary btn-sm" onclick="state.role=null;showLogin()">ログアウト</button>
+      <button class="btn-secondary btn-sm" data-click="logout">ログアウト</button>
     </div>`;
 
   let content = '';
@@ -2980,33 +2706,29 @@ async function renderTeacher() {
     content = await renderTeacherWords();
   } else if (tab === 'pattern') {
     content = renderTeacherPattern();
-  } else if (tab === 'analysis') {
-    content = await renderTeacherAnalysis();
-  } else if (tab === 'students') {
-    content = await renderTeacherStudents();
   } else if (tab === 'settings') {
     content = renderTeacherSettings();
   }
 
+  if (state.role !== 'teacher' || state.teacherTab !== tab) return;
   render(`
     ${header}
     <div class="container">
       <div class="teacher-tabs">
-        <button class="${tab === 'words' ? 'active' : 'inactive'}" onclick="teacherTab('words')">単語管理</button>
-        <button class="${tab === 'pattern' ? 'active' : 'inactive'}" onclick="teacherTab('pattern')">文型パズル</button>
-        <button class="${tab === 'analysis' ? 'active' : 'inactive'}" onclick="teacherTab('analysis')">苦手分析</button>
-        <button class="${tab === 'students' ? 'active' : 'inactive'}" onclick="teacherTab('students')">生徒一覧</button>
-        <button class="${tab === 'settings' ? 'active' : 'inactive'}" onclick="teacherTab('settings')">設定</button>
+        <button class="${tab === 'words' ? 'active' : 'inactive'}" data-click="teacherTab" data-arg="words">単語管理</button>
+        <button class="${tab === 'pattern' ? 'active' : 'inactive'}" data-click="teacherTab" data-arg="pattern">文型パズル</button>
+        <button class="${tab === 'settings' ? 'active' : 'inactive'}" data-click="teacherTab" data-arg="settings">設定</button>
       </div>
       ${content}
     </div>
   `);
-  if (tab === 'pattern') loadPatternList();
+  if (tab === 'pattern') await loadPatternList();
+  if (tab === 'words') await loadWordList();
 }
 
 window.teacherTab = (tab) => {
   state.teacherTab = tab;
-  renderTeacher();
+  return renderTeacher();
 };
 
 async function renderTeacherWords() {
@@ -3044,8 +2766,8 @@ async function renderTeacherWords() {
         </div>
       </div>
       <div style="display:flex;gap:10px;align-items:center">
-        <button class="btn-primary" onclick="addWord()">➕ 追加</button>
-        <button class="btn-danger" onclick="deleteLesson()">🗑️ このレッスンを一括削除</button>
+        <button class="btn-primary" data-click="addWord">➕ 追加</button>
+        <button class="btn-danger" data-click="deleteLesson">🗑️ このレッスンを一括削除</button>
       </div>
       <p id="add-msg" style="margin-top:8px;font-size:.9rem;min-height:18px"></p>
 
@@ -3071,7 +2793,7 @@ async function renderTeacherWords() {
             ${CONFIG.lessons.map(l => `<option value="${l}">${l}</option>`).join('')}
           </select>
         </div>
-        <button class="btn-primary" style="white-space:nowrap" onclick="copyWords()">コピー実行</button>
+        <button class="btn-primary" style="white-space:nowrap" data-click="copyWords">コピー実行</button>
       </div>
       <p id="copy-msg" style="margin-top:8px;font-size:.9rem;min-height:18px"></p>
 
@@ -3079,7 +2801,7 @@ async function renderTeacherWords() {
       <h4 style="color:#7c3aed;margin-bottom:8px">📋 まとめて貼り付け</h4>
       <p style="color:var(--muted);font-size:.85rem;margin-bottom:8px">1行に「英語,日本語」の形式で複数行まとめて入力できます</p>
       <textarea id="bulk-input" rows="5" placeholder="apple,リンゴ&#10;book,本&#10;cat,ネコ"></textarea>
-      <button class="btn-primary" style="margin-top:8px" onclick="addBulkWords()">まとめて追加</button>
+      <button class="btn-primary" style="margin-top:8px" data-click="addBulkWords">まとめて追加</button>
       <p id="bulk-msg" style="margin-top:8px;font-size:.9rem;min-height:18px"></p>
     </div>
 
@@ -3119,10 +2841,7 @@ window.deleteLesson = async () => {
     return;
   }
   if (!confirm(`${grade} ${cls} ${lesson} の単語 ${words.length}件を全て削除しますか？\nこの操作は元に戻せません。`)) return;
-  const del = F.deleteDoc
-    ? F.deleteDoc
-    : (await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js")).deleteDoc;
-  await Promise.all(words.map(w => del(F.doc(db, 'words', w.id)))); // 並列削除で高速化
+  await Promise.all(words.map(w => F.deleteDoc(F.doc(db, 'words', w.id)))); // 並列削除で高速化
   _wordsCache.clear();
   const msg = document.getElementById('add-msg');
   msg.textContent = `${words.length}件を削除しました`;
@@ -3213,9 +2932,9 @@ async function loadWordList() {
         <tbody>
           ${ws.map(w => `
             <tr>
-              <td><strong>${w.en}</strong></td>
-              <td>${w.ja}</td>
-              <td><button class="btn-danger btn-sm" onclick="removeWord('${w.id}')">削除</button></td>
+              <td><strong>${escapeHtml(w.en)}</strong></td>
+              <td>${escapeHtml(w.ja)}</td>
+              <td><button class="btn-danger btn-sm" data-click="removeWord" data-arg="${escapeHtml(w.id)}">削除</button></td>
             </tr>
           `).join('')}
         </tbody>
@@ -3232,53 +2951,6 @@ window.removeWord = async (id) => {
 };
 
 // ===== 先生：苦手分析（生徒がよく間違う単語） =====
-async function renderTeacherAnalysis() {
-  let rows = '';
-  try {
-    const snap = await F.getDocs(F.collection(db, 'mistakes'));
-    const recs = snap.docs.map(d => d.data());
-    if (recs.length === 0) {
-      rows = `<p style="color:var(--muted)">まだ記録がありません。生徒が間違えると自動でたまります。</p>`;
-    } else {
-      // 単語ごとに集計
-      const agg = new Map();
-      for (const r of recs) {
-        const k = `${r.en}|${r.grade}|${r.class}`;
-        if (!agg.has(k)) agg.set(k, { en: r.en, ja: r.ja, grade: r.grade, class: r.class, n: 0 });
-        agg.get(k).n++;
-      }
-      const top = [...agg.values()].sort((a, b) => b.n - a.n).slice(0, 30);
-      rows = `
-        <table class="ranking-table">
-          <thead><tr><th>順位</th><th>単語</th><th>意味</th><th>学年・組</th><th>間違い回数</th></tr></thead>
-          <tbody>
-            ${top.map((w, i) => `<tr>
-              <td class="rank-no">${i + 1}</td>
-              <td style="font-weight:700">${w.en}</td>
-              <td>${w.ja}</td>
-              <td>${w.grade} ${w.class}</td>
-              <td style="color:#ef4444;font-weight:700">${w.n}回</td>
-            </tr>`).join('')}
-          </tbody>
-        </table>`;
-    }
-  } catch(e) {
-    rows = `
-      <div class="note" style="background:#fef2f2;border-color:#ef4444">
-        <p style="color:#991b1b;font-size:.9rem;line-height:1.7">
-          ⚠️ データを読み込めませんでした。Firebaseのルールに以下を追加してください：<br>
-          <code style="display:block;background:#fff;padding:8px;border-radius:6px;margin-top:6px">match /mistakes/{docId} {<br>&nbsp;&nbsp;allow read, write: if true;<br>}</code>
-        </p>
-      </div>`;
-  }
-  return `
-    <div class="card">
-      <h3 style="margin-bottom:6px;color:#7c3aed">📊 よく間違われる単語 TOP30</h3>
-      <p style="color:var(--muted);font-size:.85rem;margin-bottom:16px">生徒がタイピング・ミニテストで間違えた単語の集計です。授業の重点指導に活用できます。</p>
-      ${rows}
-    </div>
-  `;
-}
 
 // ===== 先生：文型パズル管理 =====
 function renderTeacherPattern() {
@@ -3319,8 +2991,8 @@ function renderTeacherPattern() {
 
       <textarea id="pat-input" rows="6" placeholder="私は野球をします。 | I[S] play[V] baseball.[O]"></textarea>
       <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap">
-        <button class="btn-primary" onclick="addPatternSentences()">➕ まとめて追加</button>
-        <button class="btn-danger" onclick="deleteAllPatterns()">🗑️ このレッスンの文を一括削除</button>
+        <button class="btn-primary" data-click="addPatternSentences">➕ まとめて追加</button>
+        <button class="btn-danger" data-click="deleteAllPatterns">🗑️ このレッスンの文を一括削除</button>
       </div>
       <p id="pat-msg" style="margin-top:8px;font-size:.9rem;min-height:18px"></p>
 
@@ -3340,7 +3012,7 @@ function renderTeacherPattern() {
           <label>コピー元 レッスン</label>
           <select id="pat-copy-lesson">${CONFIG.lessons.map(l => `<option value="${l}">${l}</option>`).join('')}</select>
         </div>
-        <button class="btn-primary" style="white-space:nowrap" onclick="copyPatterns()">コピー実行</button>
+        <button class="btn-primary" style="white-space:nowrap" data-click="copyPatterns">コピー実行</button>
       </div>
       <p id="pat-copy-msg" style="margin-top:8px;font-size:.9rem;min-height:18px"></p>
     </div>
@@ -3348,7 +3020,7 @@ function renderTeacherPattern() {
     <div class="card">
       <h3 style="margin-bottom:16px;color:#7c3aed">📚 登録済みの文（このレッスン）</h3>
       <p style="color:var(--muted);font-size:.85rem;margin-bottom:10px">上の「学年・クラス・レッスン」を切り替えて「一覧を更新」を押すと、その内容が表示されます</p>
-      <button class="btn-secondary btn-sm" onclick="loadPatternList()" style="margin-bottom:12px">🔄 一覧を更新</button>
+      <button class="btn-secondary btn-sm" data-click="loadPatternList" style="margin-bottom:12px">🔄 一覧を更新</button>
       <div id="pattern-list-container">読み込み中…</div>
     </div>
   `;
@@ -3459,10 +3131,10 @@ async function loadPatternList() {
     const sentence = (p.chunks || []).map(c => c.text).join(' ');
     return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid #f1f5f9">
       <div style="text-align:left">
-        <div style="font-weight:700">${sentence}</div>
-        <div style="font-size:.8rem;color:var(--muted)">${p.ja} ／ 型：${p.pattern}</div>
+        <div style="font-weight:700">${escapeHtml(sentence)}</div>
+        <div style="font-size:.8rem;color:var(--muted)">${escapeHtml(p.ja)} ／ 型：${escapeHtml(p.pattern)}</div>
       </div>
-      <button class="btn-danger btn-sm" onclick="deletePattern('${p.id}')">削除</button>
+      <button class="btn-danger btn-sm" data-click="deletePattern" data-arg="${escapeHtml(p.id)}">削除</button>
     </div>`;
   }).join('');
 }
@@ -3523,10 +3195,7 @@ window.deleteAllPatterns = async () => {
 
   msg.textContent = '削除中…';
   msg.style.color = 'orange';
-  const del = F.deleteDoc
-    ? F.deleteDoc
-    : (await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js")).deleteDoc;
-  await Promise.all(pats.map(p => del(F.doc(db, 'words', p.id)).catch(() => {})));
+  await Promise.all(pats.map(p => F.deleteDoc(F.doc(db, 'words', p.id))));
   _wordsCache.clear();
   msg.textContent = `${pats.length}文を削除しました`;
   msg.style.color = 'green';
@@ -3540,182 +3209,110 @@ window.deletePattern = async (id) => {
   loadPatternList();
 };
 
-async function renderTeacherStudents() {
-  const students = await getAllStudents();
-  return `
-    <div class="card">
-      <h3 style="margin-bottom:16px;color:#7c3aed">👥 生徒一覧 (${students.length}名)</h3>
-      <table class="ranking-table">
-        <thead><tr><th>順位</th><th>名前</th><th>学年・クラス</th><th>ランク</th><th>ポイント</th><th></th></tr></thead>
-        <tbody>
-          ${students.map((s, i) => {
-            const rank = getRank(s.points);
-            return `<tr>
-              <td class="rank-no">${i + 1}</td>
-              <td>${s.name}</td>
-              <td><span class="tag tag-grade">${s.grade}</span> <span class="tag tag-class">${s.class}</span></td>
-              <td>${rank.emoji} ${rank.name}</td>
-              <td>${s.points} pt</td>
-              <td><button class="btn-danger btn-sm" onclick="deleteStudent('${s.id.replace(/'/g, "\\'")}', '${s.name.replace(/'/g, "\\'")}')">削除</button></td>
-            </tr>`;
-          }).join('')}
-        </tbody>
-      </table>
-    </div>
-  `;
-}
-
-window.deleteStudent = async (id, name) => {
-  if (!confirm(`「${name}」さんのアカウントを削除しますか？\nポイントや登録情報が消え、元に戻せません。`)) return;
-  const del = F.deleteDoc
-    ? F.deleteDoc
-    : (await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js")).deleteDoc;
-  await del(F.doc(db, 'students', id));
-  toast(`「${name}」さんを削除しました`);
-  renderTeacher(); // 一覧を再表示
-};
-
 function renderTeacherSettings() {
   return `
     <div class="card">
-      <h3 style="margin-bottom:16px;color:#7c3aed">⚙️ 設定</h3>
-      <p style="color:var(--muted);margin-bottom:20px">パスワードやランク設定は <code>app.js</code> の先頭にある <code>CONFIG</code> を編集してください。</p>
-
-      <h4 style="margin-bottom:8px">現在のパスワード</h4>
-      <table class="word-list-table" style="margin-bottom:20px">
-        <tbody>
-          <tr><td>生徒用パスワード</td><td><strong>${CONFIG.studentPassword}</strong></td></tr>
-          <tr><td>先生用パスワード</td><td><strong>${CONFIG.teacherPassword}</strong></td></tr>
-        </tbody>
-      </table>
-
-      <h4 style="margin-bottom:8px">ランク設定</h4>
-      <table class="word-list-table">
-        <thead><tr><th>ランク</th><th>必要ポイント</th></tr></thead>
-        <tbody>
-          ${CONFIG.ranks.map(r => `<tr><td>${r.emoji} ${r.name}</td><td>${r.min} pt〜</td></tr>`).join('')}
-        </tbody>
-      </table>
-
-      <hr style="margin:24px 0;border:none;border-top:1px solid #f1f5f9">
-      <h4 style="margin-bottom:8px;color:#ef4444">⚠️ 危険な操作</h4>
-      <p style="color:var(--muted);font-size:.85rem;margin-bottom:12px">全生徒のポイントを0に戻します（名前や登録情報は残ります）。元に戻せません。</p>
-      <button class="btn-danger" onclick="resetAllPoints()">🔄 全生徒のポイントを0にリセット</button>
-      <p id="reset-msg" style="margin-top:10px;font-size:.9rem;min-height:18px"></p>
-
-      <hr style="margin:24px 0;border:none;border-top:1px solid #f1f5f9">
-      <h4 style="margin-bottom:8px;color:#ef4444">🏆 ランキング記録の削除</h4>
-      <p style="color:var(--muted);font-size:.85rem;margin-bottom:12px">タイム系ランキングの記録を消します（生徒のアカウントやポイントは残ります）。元に戻せません。</p>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn-danger btn-sm" onclick="clearRecords('memory')">🎴 神経衰弱の記録を削除</button>
-        <button class="btn-danger btn-sm" onclick="clearRecords('typing')">✏️ タイピングの記録を削除</button>
-        <button class="btn-danger btn-sm" onclick="clearRecords('pattern')">🧩 文型パズルの記録を削除</button>
-        <button class="btn-danger btn-sm" onclick="clearRecords('all')">🗑️ 全ランキング記録を削除</button>
-      </div>
-      <p id="rec-msg" style="margin-top:10px;font-size:.9rem;min-height:18px"></p>
+      <h3 style="color:#7c3aed">⚙️ 設定</h3>
+      <p>ログインの管理はFirebase Authenticationで行います。</p>
+      <p>生徒の名前・出席番号・成績は保存しません。</p>
     </div>
   `;
 }
-
-// ランキング記録の削除（種類別）
-window.clearRecords = async (type) => {
-  const labels = { memory: '神経衰弱', typing: 'タイピング', pattern: '文型パズル', all: '全ランキング' };
-  const msg = document.getElementById('rec-msg');
-  if (!confirm(`「${labels[type]}」のランキング記録をすべて削除します。\n元に戻せません。よろしいですか？`)) return;
-
-  if (msg) { msg.textContent = '削除中…'; msg.style.color = 'orange'; }
-  try {
-    const snap = await F.getDocs(F.collection(db, 'memoryRecords'));
-    const del = F.deleteDoc
-      ? F.deleteDoc
-      : (await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js")).deleteDoc;
-
-    // type判定：memory=kindなし / typing / pattern / all=全部
-    const targets = snap.docs.filter(d => {
-      const kind = d.data().kind;
-      if (type === 'all') return true;
-      if (type === 'memory') return !kind;
-      return kind === type;
-    });
-
-    if (targets.length === 0) {
-      if (msg) { msg.textContent = '削除する記録がありませんでした'; msg.style.color = 'gray'; }
-      return;
-    }
-    await Promise.all(targets.map(d => del(F.doc(db, 'memoryRecords', d.id)).catch(() => {})));
-    if (msg) { msg.textContent = `${labels[type]}の記録 ${targets.length}件を削除しました`; msg.style.color = 'green'; }
-    toast('削除完了！');
-  } catch(e) {
-    if (msg) { msg.textContent = 'エラー: ' + (e?.message || e); msg.style.color = 'red'; }
-  }
-};
-
-window.resetAllPoints = async () => {
-  const students = await getAllStudents();
-  if (students.length === 0) { toast('生徒がいません'); return; }
-  if (!confirm(`全生徒 ${students.length}人 のポイントを0にリセットします。\nこの操作は元に戻せません。よろしいですか？`)) return;
-  if (!confirm('本当に実行しますか？（最終確認）')) return;
-
-  const msg = document.getElementById('reset-msg');
-  if (msg) { msg.textContent = 'リセット中…'; msg.style.color = 'orange'; }
-  await Promise.all(students.map(s =>
-    F.updateDoc(F.doc(db, 'students', s.id), { points: 0, updatedAt: Date.now() }).catch(() => {})
-  ));
-  if (msg) { msg.textContent = `${students.length}人のポイントを0にリセットしました`; msg.style.color = 'green'; }
-  toast('リセット完了！');
-};
-
 // --- 共通ヘッダー ---
 function header() {
   const s = state.student;
   const rank = s ? getRank(s.points) : null;
   return `
     <div class="header">
-      <h1 onclick="showHome()" style="cursor:pointer">📚 英単語チャレンジ</h1>
+      <h1 data-click="showHome" style="cursor:pointer">📚 英単語チャレンジ</h1>
       <div class="header-right">
-        ${rank ? `<span class="rank-badge">${rank.emoji} ${s.name}</span>` : ''}
-        <button id="mute-btn" class="btn-secondary btn-sm" onclick="toggleMute()" title="サウンド切替">${window._sfxMuted ? '🔇' : '🔊'}</button>
-        <button class="btn-secondary btn-sm" onclick="localStorage.removeItem('eitanStudentId');state.student=null;state.role=null;showLogin()">ログアウト</button>
+        ${rank ? `<span class="rank-badge">${rank.emoji} ${profileLabel(s)}</span>` : ''}
+        <button id="mute-btn" class="btn-secondary btn-sm" data-click="toggleMute" title="サウンド切替">${window._sfxMuted ? '🔇' : '🔊'}</button>
+        <button class="btn-secondary btn-sm" data-click="logout">ログアウト</button>
       </div>
     </div>
   `;
 }
 
-// ===== 初期化 =====
-// Firebaseの設定が未入力かチェック
-if (typeof window.__db === 'undefined') {
-  document.getElementById('app').innerHTML = `
-    <div class="page-center">
-      <div class="card" style="max-width:500px;text-align:center">
-        <div style="font-size:3rem;margin-bottom:12px">⚠️</div>
-        <h2 style="color:#ef4444;margin-bottom:8px">Firebase未設定</h2>
-        <p>index.html にFirebaseの設定を貼り付けてください。</p>
-        <p style="margin-top:8px"><a href="setup-guide.html">セットアップガイドを見る →</a></p>
-      </div>
-    </div>`;
-} else {
-  // 前回の生徒情報があれば自動ログイン
-  (async () => {
-    const savedId = localStorage.getItem('eitanStudentId');
-    if (savedId) {
-      try {
-        const student = await getStudent(savedId);
-        if (student) {
-          state.student = student;
-          state.role = 'student';
-          showHome();
-          return;
-        }
-      } catch(e) {}
-      localStorage.removeItem('eitanStudentId');
-    }
-    showLogin();
-  })();
 
-  // 先生ダッシュボードの単語一覧を遅延ロード
-  document.addEventListener('click', (e) => {
-    if (state.screen === 'teacher' && state.teacherTab === 'words') {
-      setTimeout(() => loadWordList(), 100);
+function clearLegacyStorage() {
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const key = localStorage.key(i);
+    if (key === 'eitanStudentId' || /^eitan(Weak|Streak|Daily)_/.test(key)) localStorage.removeItem(key);
+  }
+}
+
+try { clearLegacyStorage(); } catch {}
+window.addEventListener('pageshow', event => {
+  if (event.persisted) location.reload();
+});
+const actions = {
+  showLogin: value => showLogin(value),
+  typeWeak: () => startTypingHint(getWeakWords()),
+  quizWeak: () => startQuiz(getWeakWords()),
+  showHome: () => showHome(),
+  showLessonSelect: value => showLessonSelect(value),
+  startPattern: () => startPattern(),
+  showWeakMenu: () => showWeakMenu(),
+  showMyRecords: () => showMyRecords(),
+  toggleLesson: (value, el) => toggleLesson(value, el),
+  startActivity: () => startActivity(),
+  checkTyping: () => checkTyping(),
+  handleTypingKey: (_, el, event) => handleTypingKey(event),
+  showHint: () => showHint(),
+  skipWord: () => skipWord(),
+  focusTyping: () => document.getElementById('type-input')?.focus(),
+  skipTypingHint: () => skipTypingHint(),
+  checkTypingHint: () => checkTypingHint(),
+  handleTypingHintKey: (_, el, event) => handleTypingHintKey(event),
+  answerQuiz: (_, el) => answerQuiz(el),
+  stopShooter: () => stopShooter(),
+  selectMemCard: value => selectMemCard(value),
+  quitMemory: () => quitMemory(),
+  startPOP: () => startPOP(),
+  drawCard: () => drawCard(),
+  resolvePOP: () => resolvePOP(),
+  speakWord: value => speakWord(value),
+  cardResult: value => cardResult(value === 'true'),
+  endPOP: () => { if (confirm('ゲームを終了しますか？')) showPOPResult(); },
+  restartPOP: () => showPOPSetup(state.popWords),
+  patternMode: value => patternMode(value),
+  togglePatternLesson: (value, el) => togglePatternLesson(value, el),
+  startPatternTextbook: () => startPatternTextbook(),
+  patternMove: (_, el) => patternMove(el),
+  renderPattern: () => renderPattern(),
+  dismissPopup: (_, el) => el.closest('.rankup-popup')?.remove(),
+  logout: () => logout(),
+  teacherTab: value => teacherTab(value),
+  addWord: () => addWord(),
+  deleteLesson: () => deleteLesson(),
+  copyWords: () => copyWords(),
+  addBulkWords: () => addBulkWords(),
+  removeWord: value => removeWord(value),
+  addPatternSentences: () => addPatternSentences(),
+  deleteAllPatterns: () => deleteAllPatterns(),
+  copyPatterns: () => copyPatterns(),
+  loadPatternList: () => loadPatternList(),
+  deletePattern: value => deletePattern(value),
+  toggleMute: () => toggleMute(),
+};
+
+
+function showActionError() {
+  toast('操作を完了できませんでした。通信やログイン状況を確認してください。');
+}
+
+for (const type of ['click', 'input', 'keydown']) {
+  document.addEventListener(type, event => {
+    const el = event.target.closest?.('[data-' + type + ']');
+    if (!el) return;
+    const name = el.dataset[type];
+    if (!Object.hasOwn(actions, name)) return;
+    try {
+      Promise.resolve(actions[name](el.dataset.arg, el, event)).catch(showActionError);
+    } catch {
+      showActionError();
     }
   });
 }
+showLogin();

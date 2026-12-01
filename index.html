@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'self' https://www.gstatic.com https://www.google.com/recaptcha/ https://www.recaptcha.net/recaptcha/; style-src 'self' 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; connect-src 'self' https://www.gstatic.com https://www.google.com https://www.recaptcha.net https://recaptchaenterprise.googleapis.com https://firebaseappcheck.googleapis.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseinstallations.googleapis.com; frame-src https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/ https://www.recaptcha.net/recaptcha/;">
   <title>英単語チャレンジ！</title>
   <!-- 接続を先読みして初期ロードを高速化 -->
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
@@ -26,36 +28,6 @@
     <style>@keyframes appspin{to{transform:rotate(360deg)}}</style>
   </div>
 
-  <!-- Firebase SDK -->
-  <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-    import {
-      getFirestore, collection, doc, getDoc, setDoc, updateDoc,
-      getDocs, addDoc, query, where, orderBy, increment, deleteDoc
-    } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
-
-    const firebaseConfig = {
-      apiKey: "AIzaSyDqasBs6ZLzkcylAX-cGfFfS4UirteIR0E",
-      authDomain: "minoshinn-eigobu-2026.firebaseapp.com",
-      projectId: "minoshinn-eigobu-2026",
-      storageBucket: "minoshinn-eigobu-2026.firebasestorage.app",
-      messagingSenderId: "975265918610",
-      appId: "1:975265918610:web:3f5d0a2a064cb119f5c04b",
-      measurementId: "G-GB2VQVPB3D"
-    };
-
-    const app = initializeApp(firebaseConfig);
-    const db = getFirestore(app);
-
-    window.__db = db;
-    window.__firebase = {
-      collection, doc, getDoc, setDoc, updateDoc,
-      getDocs, addDoc, query, where, orderBy, increment, deleteDoc
-    };
-
-    const script = document.createElement('script');
-    script.src = 'app.js?v=20260917-1';
-    document.body.appendChild(script);
-  </script>
+  <script type="module" src="./firebase-init.js?v=20261201-1"></script>
 </body>
 </html>
