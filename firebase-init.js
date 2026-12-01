@@ -21,16 +21,23 @@ async function startApp() {
     import('https://www.gstatic.com/firebasejs/13.4.0/firebase-app-check.js'),
   ]);
   const firebase = appSdk.initializeApp(firebaseConfig);
-  appCheck.initializeAppCheck(firebase, {
+  const check = appCheck.initializeAppCheck(firebase, {
     provider: new appCheck.ReCaptchaEnterpriseProvider(appCheckSiteKey),
     isTokenAutoRefreshEnabled: true,
   });
 
   const auth = authSdk.initializeAuth(firebase, { persistence: authSdk.inMemoryPersistence });
-  window.__auth = { auth, signInWithEmailAndPassword: authSdk.signInWithEmailAndPassword, signOut: authSdk.signOut };
+  window.__auth = {
+    auth,
+    signInWithEmailAndPassword: authSdk.signInWithEmailAndPassword,
+    signOut: authSdk.signOut,
+    async verifyAppConnection() {
+      await appCheck.getToken(check);
+    },
+  };
   window.__db = firestore.initializeFirestore(firebase, { localCache: firestore.memoryLocalCache() });
   window.__firebase = firestore;
-  await import('./app.js?v=20261201-1');
+  await import('./app.js?v=20261202-2');
 }
 
 startApp().catch(() => {

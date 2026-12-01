@@ -234,6 +234,20 @@ async function deleteWord(id) {
 // --- ログイン ---
 let loginPending = false;
 
+function appCheckStatus(error) {
+  const code = error?.code;
+  const http = error?.customData?.httpStatus;
+  if (Number.isInteger(http) && http >= 400 && http <= 599) return `AC-${http}`;
+  if (code === 'appCheck/recaptcha-error') return 'AC-RECAPTCHA';
+  if (code === 'appCheck/fetch-network-error') return 'AC-NETWORK';
+  if (code === 'appCheck/throttled' || code === 'appCheck/initial-throttle') return 'AC-RETRY';
+  return 'AC-ERROR';
+}
+
+function appConnectionMessage(error) {
+  return `端末の安全性確認ができませんでした。通信状況を確認し、ブラウザで開き直してください（${appCheckStatus(error)}）。`;
+}
+
 function options(values) {
   return values.map(value => `<option value="${value}">${value}</option>`).join('');
 }
@@ -260,9 +274,25 @@ function showLogin(tab = 'student', message = '') {
           <input type="password" id="pw-input" autocomplete="off" maxlength="4096" required></div>
         <button type="submit" class="btn-primary btn-full">ログイン</button>
       </form>
+      <button id="login-connection-check" type="button">接続を確認</button>
       <p id="login-error" role="status" style="color:#b91c1c;min-height:20px">${escapeHtml(message)}</p>
     </div></div>
   `);
+  document.getElementById('login-connection-check').addEventListener('click', async event => {
+    if (loginPending) return;
+    const button = event.currentTarget;
+    const status = document.getElementById('login-error');
+    button.disabled = true;
+    status.textContent = '安全性確認中…';
+    try {
+      await A.verifyAppConnection();
+      if (!loginPending) status.textContent = '安全性確認に成功しました。ログインをお試しください。';
+    } catch (error) {
+      if (!loginPending) status.textContent = appConnectionMessage(error);
+    } finally {
+      button.disabled = false;
+    }
+  });
   document.getElementById('app-login').addEventListener('submit', event => {
     event.preventDefault();
     if (loginPending) return;
@@ -286,9 +316,14 @@ async function completeLogin(role, password, selection) {
   loginPending = true;
   const loginError = document.getElementById('login-error');
   if (loginError) loginError.textContent = '確認中…';
+  let stage = 'auth';
   try {
     const email = role === 'student' ? 'practice@students.eitan.invalid' : 'teacher@staff.eitan.invalid';
     const { user } = await A.signInWithEmailAndPassword(A.auth, email, password);
+    stage = 'app-check';
+    if (loginError) loginError.textContent = '安全性確認中…';
+    await A.verifyAppConnection();
+    stage = 'membership';
     const member = await F.getDocFromServer(F.doc(db, 'members', user.uid));
     const profile = member.data();
     if (!profile?.enabled || profile.role !== role) throw new Error('Access denied');
@@ -296,6 +331,7 @@ async function completeLogin(role, password, selection) {
       state.student = { id: user.uid, ...selection, points: 0 };
     }
     state.role = role;
+    stage = 'home';
     if (role === 'teacher') await showTeacher();
     else showHome();
   } catch (error) {
@@ -303,11 +339,19 @@ async function completeLogin(role, password, selection) {
     state.student = null;
     await A.signOut(A.auth).catch(() => {});
     const messages = {
+      'auth/invalid-credential': 'パスワードが一致しません。入力をご確認ください。',
+      'auth/wrong-password': 'パスワードが一致しません。入力をご確認ください。',
       'auth/too-many-requests': '試行回数が上限に達しました。時間をおいてお試しください。',
       'auth/network-request-failed': '通信状況を確認して、もう一度お試しください。',
+      'auth/user-disabled': 'このログインは停止されています。担当の先生にご相談ください。',
     };
-    const fallback = role === 'teacher' ? '先生用パスワードを確認してください。' : '学年・組・番号・生徒用パスワードを確認してください。';
-    showLogin(role, messages[error?.code] || fallback);
+    const message = stage === 'auth'
+      ? messages[error?.code] || 'ログイン認証を完了できませんでした。担当の先生にご相談ください（AUTH）。'
+      : stage === 'app-check' ? appConnectionMessage(error)
+      : error?.code === 'unavailable' ? '教材サーバーに接続できません。通信状況を確認してください（DB-NETWORK）。'
+      : stage === 'membership' ? '利用権限を確認できませんでした。担当の先生にご相談ください（DB-ROLE）。'
+      : '教材を表示できませんでした。担当の先生にご相談ください（DB-HOME）。';
+    showLogin(role, message);
   } finally {
     loginPending = false;
   }
