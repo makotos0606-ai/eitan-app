@@ -37,7 +37,7 @@ async function startApp() {
   };
   window.__db = firestore.initializeFirestore(firebase, { localCache: firestore.memoryLocalCache() });
   window.__firebase = firestore;
-  await import('./app.js?v=20261202-2');
+  await import('./app.js?v=20261209-1');
 }
 
 startApp().catch(() => {

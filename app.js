@@ -189,6 +189,19 @@ async function getWords(grade, cls, lesson) {
   return (await getWordsRaw(grade, cls, lesson)).filter(w => w.kind !== 'pattern');
 }
 
+// 1年 Lesson 8 の通常練習は、本文を読む助けになる語句だけを使う。
+// 教材の原本と、先生画面の管理・コピーには影響させない。
+const GRADE_ONE_LESSON_EIGHT_PHRASES = new Set([
+  'read letters', 'before that', 'american newspaper', 'some of', 'working for',
+  'one thousand', 'ten thousand', 'continue to', 'make children happy', 'think of',
+]);
+
+async function getPracticeWords(grade, cls, lesson) {
+  const words = await getWords(grade, cls, lesson);
+  if (grade !== '1年' || lesson !== 'Lesson 8') return words;
+  return words.filter(w => GRADE_ONE_LESSON_EIGHT_PHRASES.has(w.en.trim().toLowerCase()));
+}
+
 // 指定レッスンの文型パズル文を取得
 async function getPatternsByLesson(grade, cls, lesson) {
   return (await getWordsRaw(grade, cls, lesson)).filter(w => w.kind === 'pattern');
@@ -577,7 +590,7 @@ window.startActivity = async () => {
     // 全レッスンを同時に取得（1つ失敗しても他は生かす）
     const results = await Promise.all(
       selectedLessons.map(l =>
-        getWords(state.student.grade, state.student.class, l).catch(() => [])
+        getPracticeWords(state.student.grade, state.student.class, l).catch(() => [])
       )
     );
     let words = [].concat(...results);
@@ -773,6 +786,7 @@ const KB_ROWS = [
   ['Q','W','E','R','T','Y','U','I','O','P'],
   ['A','S','D','F','G','H','J','K','L'],
   ['Z','X','C','V','B','N','M'],
+  [' '],
 ];
 
 function buildKeyboardHTML(word, typed) {
@@ -784,7 +798,9 @@ function buildKeyboardHTML(word, typed) {
         const isNext  = k === nextChar;
         const isTyped = typedUpper.includes(k) && !isNext;
         const cls = isNext ? 'th-key next' : isTyped ? 'th-key typed' : 'th-key';
-        return `<div class="${cls}">${k}</div>`;
+        return k === ' '
+          ? `<div class="${cls}" style="width:6rem">スペース</div>`
+          : `<div class="${cls}">${k}</div>`;
       }).join('')}
     </div>
   `).join('');
@@ -793,13 +809,15 @@ function buildKeyboardHTML(word, typed) {
 // ===== 単語の色分け表示（正しく打済=グレー / 誤り=赤 / 次=オレンジ / 残り=黒） =====
 function buildWordColorHTML(word, typed) {
   return word.en.split('').map((ch, i) => {
+    // 普通の半角空白はインライン要素間で折り畳まれてしまう。
+    const text = ch === ' ' ? (i === typed.length ? '␣' : '&nbsp;') : escapeHtml(ch);
     if (i < typed.length) {
       const ok = typed[i].toLowerCase() === ch.toLowerCase();
-      return `<span style="color:${ok ? '#94a3b8' : '#ef4444'}">${escapeHtml(ch)}</span>`;
+      return `<span style="color:${ok ? '#94a3b8' : '#ef4444'}">${text}</span>`;
     } else if (i === typed.length) {
-      return `<span style="color:#f97316;font-weight:900;text-decoration:underline">${escapeHtml(ch)}</span>`;
+      return `<span style="color:#f97316;font-weight:900;text-decoration:underline">${text}</span>`;
     } else {
-      return `<span style="color:#1e293b">${escapeHtml(ch)}</span>`;
+      return `<span style="color:#1e293b">${text}</span>`;
     }
   }).join(' ');
 }
@@ -809,7 +827,7 @@ function buildTypedRowHTML(word, typed) {
   if (!typed) return '<span style="color:#94a3b8;font-style:italic">ここに入力してね</span>';
   const spans = typed.split('').map((ch, i) => {
     const ok = word && i < word.en.length && ch.toLowerCase() === word.en[i].toLowerCase();
-    return `<span style="color:${ok ? '#1e293b' : '#ef4444'};font-weight:700">${escapeHtml(ch)}</span>`;
+    return `<span style="color:${ok ? '#1e293b' : '#ef4444'};font-weight:700">${ch === ' ' ? '&nbsp;' : escapeHtml(ch)}</span>`;
   }).join(' ');
   return `${spans}<span class="th-cursor">|</span>`;
 }
@@ -1068,7 +1086,7 @@ window.checkTypingHint = () => {
   const word = ts.list[ts.index];
   const inp  = document.getElementById('type-input');
   if (!inp) return;
-  let raw      = inp.value.trim();
+  let raw      = inp.value.trimStart();
   let val      = raw.toLowerCase();
   const target = word.en.toLowerCase();
 
@@ -1141,8 +1159,7 @@ window.handleTypingHintKey = (e) => {
   const wordColorArea = document.getElementById('word-color-area');
   const typedRowArea  = document.getElementById('typed-row-area');
   if (wordColorArea) {
-    wordColorArea.innerHTML = word.en.split('')
-      .map(ch => `<span style="color:#1e293b">${escapeHtml(ch)}</span>`).join(' ');
+    wordColorArea.textContent = word.en;
   }
   if (typedRowArea) {
     typedRowArea.innerHTML = `<span style="color:#ef4444;font-weight:800">正解: ${escapeHtml(word.en)}</span>`;
@@ -2957,7 +2974,7 @@ window.addBulkWords = async () => {
 async function loadWordList() {
   const container = document.getElementById('word-list-container');
   if (!container) return;
-  const words = await getAllWords();
+  const words = (await getAllWords()).filter(w => w.kind !== 'pattern');
   if (words.length === 0) { container.innerHTML = '<p style="color:var(--muted)">まだ単語が登録されていません</p>'; return; }
 
   // グループ化
