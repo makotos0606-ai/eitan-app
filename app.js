@@ -630,6 +630,63 @@ window.startActivity = async () => {
   }
 };
 
+// ===== 学年・レッスン・種目別の匿名ランキング =====
+const RANK_LIMIT = 1000;
+const RANK_TIME_MAX_MS = 3600000;
+
+function rankSession(game, lessons, size, variant = 0) {
+  const grade = CONFIG.grades.indexOf(state.student?.grade) + 1;
+  const lesson = lessons.length === 1 ? CONFIG.lessons.indexOf(lessons[0]) + 1 : 0;
+  const bucket = grade && lesson && Number.isInteger(size) && size >= 1 && size <= 999
+    ? `g${grade}-l${lesson}-${game}-n${size}-v${variant}` : null;
+  return { bucket, start: performance.now(), finished: false };
+}
+
+function finishRankedActivity(round, {
+  title, emoji, retryAction = 'showLessonSelect', retryArg = '',
+  eligible = true, timeMs, score,
+}) {
+  if (!round || round.finished) return;
+  round.finished = true;
+  const elapsed = Math.max(0, Math.floor(timeMs ?? (performance.now() - round.start)));
+  const isScore = Number.isInteger(score);
+  const value = isScore ? score : Math.floor(elapsed / 100);
+  const validValue = isScore ? value >= 0 && value <= 1000000 : elapsed >= 100 && elapsed <= RANK_TIME_MAX_MS;
+  const ranked = round.bucket && eligible && validValue;
+  state.screen = 'practice-result';
+  render(`
+    <div class="page-center">
+      <div class="card" style="text-align:center;width:min(100%,520px)">
+        <div aria-hidden="true" style="font-size:2.5rem">${emoji}</div>
+        <h2>${escapeHtml(title)}</h2>
+        <p style="margin:16px 0 4px;color:var(--muted)">今回のタイム</p>
+        <p style="font-size:2.5rem;font-weight:900;font-variant-numeric:tabular-nums">${formatMemTime(elapsed)}</p>
+        <p id="practice-rank" role="status" style="font-weight:800;margin:12px 0 22px">${ranked ? '順位を確認中…' : '順位：対象外'}</p>
+        <div style="display:flex;justify-content:center;gap:10px">
+          <button class="btn-secondary" data-click="${escapeHtml(retryAction)}" data-arg="${escapeHtml(retryArg)}">もう一度</button>
+          <button class="btn-primary" data-click="showHome">ホームへ</button>
+        </div>
+      </div>
+    </div>
+  `);
+  if (!ranked) return;
+  const status = document.getElementById('practice-rank');
+  void (async () => {
+    const attempts = F.collection(db, 'practiceRankings', round.bucket, 'attempts');
+    // 学年・レッスン・種目・問題数は区分にのみ使用。記録本文は数値1個のみ。
+    const faster = F.query(attempts, F.where('value', isScore ? '>' : '<', value), F.limit(RANK_LIMIT));
+    const snap = await F.getCountFromServer(faster);
+    await F.setDoc(F.doc(attempts), { value });
+    const ahead = snap.data().count;
+    if (status.isConnected) {
+      const rank = ahead >= RANK_LIMIT ? '上位1000位圏外' : `${ahead + 1}位`;
+      status.textContent = `順位：${rank}${isScore ? '（得点順）' : ''}`;
+    }
+  })().catch(() => {
+    if (status.isConnected) status.textContent = '順位：取得できませんでした';
+  });
+}
+
 // --- タイピング練習 ---
 // Fisher-Yates（偏りのない本物のシャッフル）
 function shuffle(arr) {
@@ -648,7 +705,8 @@ function startTyping(words) {
 function beginTyping(words) {
   state.screen = 'typing';
   const list = shuffle(words);
-  state.typingState = { list, index: 0, correct: 0, wrong: 0, done: false, hintLevel: 0 };
+  state.typingState = { list, index: 0, correct: 0, wrong: 0, done: false, hintLevel: 0,
+    rankRound: rankSession('typing', selectedLessons, list.length) };
   renderTyping();
 }
 
@@ -767,26 +825,14 @@ window.skipWord = () => {
   renderTyping();
 };
 
-async function showTypingResult() {
+function showTypingResult() {
   const ts = state.typingState;
-  const bonus = ts.correct === ts.list.length ? CONFIG.points.typingLesson : 0;
-  if (bonus > 0) await addPoints(state.student.id, bonus);
-
-  render(`
-    <div class="overlay"></div>
-    <div class="score-popup">
-      <h2>練習おわり！</h2>
-      <div class="big">⌨️</div>
-      <p>${ts.list.length}問中 <strong>${ts.correct}問</strong> 正解</p>
-      ${bonus > 0 ? `<p style="color:var(--accent);font-weight:700">パーフェクトボーナス +${bonus}pt 🎉</p>` : ''}
-      <div class="pts-earned">+${ts.correct * CONFIG.points.typingCorrect + bonus} pt</div>
-      <p style="color:var(--muted);font-size:.85rem;margin-bottom:20px">合計 ${state.student.points} pt</p>
-      <div style="display:flex;gap:10px">
-        <button class="btn-secondary" data-click="showLessonSelect" data-arg="typing">もう一度</button>
-        <button class="btn-primary" data-click="showHome">ホームへ</button>
-      </div>
-    </div>
-  `);
+  if (ts.rankRound.finished) return;
+  const perfect = ts.correct === ts.list.length;
+  if (perfect) addPoints(state.student.id, CONFIG.points.typingLesson);
+  finishRankedActivity(ts.rankRound, {
+    title: '練習おわり！', emoji: '⌨️', retryArg: 'typing', eligible: perfect,
+  });
 }
 
 // --- タイピング練習（頭文字ヒント＋間違えたら1文字ずつ） ---
@@ -892,11 +938,11 @@ function playSfx(kind = 'type') {
 // 旧名の互換（タイピングから呼ばれる）
 function playTypeSound(kind = 'type') { playSfx(kind); }
 
-function startTypingHint(words) {
-  startCountdown('タイピング練習', () => beginTypingHint(words));
+function startTypingHint(words, lessons = [...selectedLessons]) {
+  startCountdown('タイピング練習', () => beginTypingHint(words, lessons));
 }
 
-function beginTypingHint(words) {
+function beginTypingHint(words, lessons) {
   state.screen = 'typing-hint';
   // 同じ単語は1回だけ（複数レッスンの重複を除去）→ 1巡のみ
   const seen = new Set();
@@ -911,7 +957,8 @@ function beginTypingHint(words) {
     list, index: 0, correct: 0, wrong: 0,
     revealing: false, lastLen: 0,
     startTime: Date.now(),
-    lesson: selectedLessons.join('+') || '-',
+    lesson: lessons.join('+') || '-',
+    rankRound: rankSession('typing-hint', lessons, list.length),
   };
   // 経過タイム表示（200msごと更新）
   const ts = state.typingHintState;
@@ -1187,64 +1234,30 @@ window.skipTypingHint = () => {
   advanceTypingHint();
 };
 
-async function showTypingHintResult() {
+function showTypingHintResult() {
   const ts = state.typingHintState;
-  if (ts._timer) clearInterval(ts._timer);
-  const rawSec     = (Date.now() - ts.startTime) / 1000;
-  const skips      = ts.skips || 0;
-  const penaltySec = skips * TYPING_SKIP_PENALTY_SEC;
-  const timeSec    = rawSec + penaltySec;   // ランキングに使うのはペナルティ込みのタイム
-  const timeStr    = formatMemTime(timeSec * 1000);
-  const nWords     = ts.list.length;
-  const s = state.student;
+  if (ts.rankRound.finished) return;
+  clearInterval(ts._timer);
+  const timeMs = Date.now() - ts.startTime + (ts.skips || 0) * TYPING_SKIP_PENALTY_SEC * 1000;
+  const perfect = ts.correct === ts.list.length && !ts.skips;
+  if (perfect) addPoints(state.student.id, CONFIG.points.typingLesson);
+  savePersonalBest('typing', { timeSec: timeMs / 1000, total: ts.list.length, correct: ts.correct });
   playSfx('win');
-
-  const bonus = ts.correct === nWords ? CONFIG.points.typingLesson : 0;
-  if (bonus > 0) addPoints(s.id, bonus);
-
-  render(`
-    ${header()}
-    <div class="container" style="max-width:520px;padding-top:32px;text-align:center">
-      <div style="font-size:3rem">✏️</div>
-      <p style="color:var(--muted);margin-top:12px">結果を計算中…</p>
-    </div>
-  `);
-
-
-  const record = savePersonalBest('typing', { timeSec, total: nWords, correct: ts.correct });
-  const perWord = (timeSec / nWords).toFixed(1);
-
-  render(`
-    ${header()}
-    <div class="container" style="max-width:560px">
-      <div style="background:linear-gradient(135deg,#eff6ff,#dbeafe);border-radius:20px;
-        padding:28px 24px;text-align:center;margin-bottom:20px;box-shadow:var(--shadow)">
-        <div style="font-size:3rem;margin-bottom:4px">✏️</div>
-        <h2 style="color:#1d4ed8;margin-bottom:12px">1巡クリア！</h2>
-        <div style="font-size:2.6rem;font-weight:900;color:#1e293b;font-variant-numeric:tabular-nums">${timeStr}</div>
-        <p style="color:var(--muted);margin:6px 0 4px">${nWords}語 ／ 正解 ${ts.correct} ／ 1語平均 ${perWord}秒</p>
-        ${skips > 0 ? `<p style="color:#ef4444;font-weight:700;font-size:.9rem;margin-bottom:8px">⏱ スキップ ${skips}回 → +${skips * 3}分 加算（実タイム ${formatMemTime(rawSec * 1000)}）</p>` : ''}
-        ${bonus > 0 ? `<p style="color:var(--accent);font-weight:700">パーフェクトボーナス +${bonus}pt 🎉</p>` : ''}
-        <div class="pts-earned">+${ts.correct * CONFIG.points.typingCorrect + bonus} pt</div>
-        ${personalBestLine(record, '自己ベスト（1語平均）', true)}
-      </div>
-      <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" data-click="showLessonSelect" data-arg="typing-hint">もう一度</button>
-        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
-      </div>
-    </div>
-  `);
+  finishRankedActivity(ts.rankRound, {
+    title: '練習おわり！', emoji: '✏️', retryArg: 'typing-hint', timeMs, eligible: perfect,
+  });
 }
 
 // --- ミニテスト ---
-function startQuiz(words) {
-  startCountdown('ミニテスト', () => beginQuiz(words));
+function startQuiz(words, lessons = [...selectedLessons]) {
+  startCountdown('ミニテスト', () => beginQuiz(words, lessons));
 }
 
-function beginQuiz(words) {
+function beginQuiz(words, lessons) {
   state.screen = 'quiz';
   const list = shuffle(words);
-  state.quizState = { list, index: 0, correct: 0, answered: false };
+  state.quizState = { list, index: 0, correct: 0, answered: false,
+    rankRound: rankSession('quiz', lessons, list.length) };
   renderQuiz();
 }
 
@@ -1339,29 +1352,16 @@ window.nextQuiz = () => {
   renderQuiz();
 };
 
-async function showQuizResult() {
+function showQuizResult() {
   const qs = state.quizState;
+  if (qs.rankRound.finished) return;
   clearQuizKeys();
   playSfx('win');
   const perfect = qs.correct === qs.list.length;
-  const bonus = perfect ? CONFIG.points.quizPerfect : 0;
-  if (bonus > 0) await addPoints(state.student.id, bonus);
-
-  render(`
-    <div class="overlay"></div>
-    <div class="score-popup">
-      <h2>テスト終了！</h2>
-      <div class="big">${perfect ? '🏆' : '🧠'}</div>
-      <p>${qs.list.length}問中 <strong>${qs.correct}問</strong> 正解</p>
-      ${perfect ? `<p style="color:var(--accent);font-weight:700">パーフェクト！ +${bonus}pt 🎉</p>` : ''}
-      <div class="pts-earned">+${qs.correct * CONFIG.points.quizCorrect + bonus} pt</div>
-      <p style="color:var(--muted);font-size:.85rem;margin-bottom:20px">合計 ${state.student.points} pt</p>
-      <div style="display:flex;gap:10px">
-        <button class="btn-secondary" data-click="showLessonSelect" data-arg="quiz">もう一度</button>
-        <button class="btn-primary" data-click="showHome">ホームへ</button>
-      </div>
-    </div>
-  `);
+  if (perfect) addPoints(state.student.id, CONFIG.points.quizPerfect);
+  finishRankedActivity(qs.rankRound, {
+    title: 'テスト終了！', emoji: '🧠', retryArg: 'quiz', eligible: perfect,
+  });
 }
 
 // --- 自分の記録 ---
@@ -1411,6 +1411,7 @@ function beginShooter(words) {
     targets: [],
     _interval: null,
     timeLeft: 90,
+    rankRound: rankSession('shooter', selectedLessons, words.length),
   };
   buildShooterUI();
   buildShooterTargets();
@@ -1753,33 +1754,19 @@ function startShooterTimer() {
   state.shooterState._interval = interval;
 }
 
-window.stopShooter = () => { if (confirm('ゲームを終了しますか？')) endShooter(); };
+window.stopShooter = () => { if (confirm('ゲームを終了しますか？')) endShooter(false); };
 
-async function endShooter() {
+function endShooter(completed = true) {
   const ss = state.shooterState;
-  if (!ss) return;
+  if (!ss || ss.rankRound.finished) return;
   ss.running = false;
-  if (ss._interval) clearInterval(ss._interval);
-
+  clearInterval(ss._interval);
   const bonus = ss.noMiss ? CONFIG.points.shooterBonus * 10 : 0;
-  const pts   = Math.floor(ss.score / 10) + bonus;
-  if (pts > 0) await addPoints(state.student.id, pts);
-
-  render(`
-    <div class="overlay"></div>
-    <div class="score-popup">
-      <h2>ゲーム終了！</h2>
-      <div class="big">🎯</div>
-      <p>正解 <strong>${ss.answered}</strong> 問 ／ ミス <strong>${ss.misses}</strong> 回</p>
-      ${bonus > 0 ? `<p style="color:var(--accent);font-weight:700">ノーミスボーナス +${bonus}pt 🎉</p>` : ''}
-      <div class="pts-earned">+${pts} pt</div>
-      <p style="color:var(--muted);font-size:.85rem;margin-bottom:20px">合計 ${state.student.points} pt</p>
-      <div style="display:flex;gap:10px">
-        <button class="btn-secondary" data-click="showLessonSelect" data-arg="shooter">もう一度</button>
-        <button class="btn-primary" data-click="showHome">ホームへ</button>
-      </div>
-    </div>
-  `);
+  const pts = Math.floor(ss.score / 10) + bonus;
+  if (pts > 0) addPoints(state.student.id, pts);
+  finishRankedActivity(ss.rankRound, {
+    title: 'ゲーム終了！', emoji: '🎯', retryArg: 'shooter', eligible: completed, score: ss.score,
+  });
 }
 
 // ===== 神経衰弱（全カード表示・タイムアタック） =====
@@ -1823,6 +1810,7 @@ function beginMemory(words) {
     startTime: Date.now(),
     timerInterval: null,
     lesson: selectedLessons.join('+'),
+    rankRound: rankSession('memory', selectedLessons, pairCount),
   };
 
   // タイマー開始
@@ -1957,60 +1945,17 @@ window.selectMemCard = (cardId) => {
   }
 };
 
-async function showMemoryResult(timeMs) {
-  const ms      = state.memoryState;
-  const total   = ms.enCards.length;
-  const timeStr = formatMemTime(timeMs);
-  const timeSec = timeMs / 1000;
-  const s       = state.student;
+function showMemoryResult(timeMs) {
+  const ms = state.memoryState;
+  if (!ms || ms.rankRound.finished || state.screen !== 'memory') return;
+  const total = ms.enCards.length;
   playSfx('win');
-
-  // まず結果画面を即表示（ローディング中）
-  render(`
-    ${header()}
-    <div class="container" style="max-width:520px;padding-top:32px;text-align:center">
-      <div style="font-size:3rem">🎴</div>
-      <p style="color:var(--muted);margin-top:12px">結果を計算中…</p>
-    </div>
-  `);
-
-
   const pts = CONFIG.points.memoryComplete + Math.max(0, total * CONFIG.points.memoryMatch - ms.misses * 2);
-  addPoints(s.id, pts);
-  let record;
-  try {
-    record = savePersonalBest('memory', { timeSec, total, misses: ms.misses });
-  } catch {}
-  if (state.student !== s || state.screen !== 'memory') return;
-
-  render(`
-    ${header()}
-    <div class="container" style="max-width:520px">
-
-      <!-- タイム結果カード -->
-      <div style="background:linear-gradient(135deg,#ecfdf5,#d1fae5);border-radius:20px;
-        padding:32px 24px;text-align:center;margin-bottom:20px;box-shadow:var(--shadow)">
-        <div style="font-size:3.5rem;margin-bottom:4px">🎴</div>
-        <h2 style="color:#059669;font-size:1.6rem;margin-bottom:16px">全部マッチ！クリア！</h2>
-
-        <!-- タイム大きく -->
-        <div style="background:white;border-radius:16px;padding:16px 24px;margin-bottom:12px;
-          box-shadow:0 2px 12px rgba(8,145,178,.15)">
-          <div style="font-size:.8rem;color:var(--muted);letter-spacing:2px;margin-bottom:4px">YOUR TIME</div>
-          <div style="font-size:3rem;font-weight:900;color:#0891b2;
-            font-variant-numeric:tabular-nums;letter-spacing:2px">${timeStr}</div>
-          <div style="font-size:.9rem;color:var(--muted);margin-top:4px">ミス ${ms.misses} 回</div>
-        </div>
-
-        ${personalBestLine(record, '自己ベスト')}
-        <div style="font-size:1.8rem;font-weight:800;color:var(--accent)">+${pts} pt</div>
-      </div>
-      <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" data-click="showLessonSelect" data-arg="memory">もう一度</button>
-        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
-      </div>
-    </div>
-  `);
+  addPoints(state.student.id, pts);
+  savePersonalBest('memory', { timeSec: timeMs / 1000, total, misses: ms.misses });
+  finishRankedActivity(ms.rankRound, {
+    title: '全部マッチ！', emoji: '🎴', retryArg: 'memory', timeMs,
+  });
 }
 
 // ===== POP ゲーム =====
@@ -2067,6 +2012,7 @@ window.startPOP = () => {
   };
   startCountdown('POPゲーム', () => {
     state.screen = 'pop';
+    state.popState.rankRound = rankSession('pop', selectedLessons, wordCards.length, count);
     renderPOP();
   });
 };
@@ -2234,60 +2180,16 @@ window.resolvePOP = () => {
 };
 
 // --- 結果画面 ---
-function showPOPResult() {
+function showPOPResult(completed = true) {
   const ps = state.popState;
+  if (!ps?.rankRound || ps.rankRound.finished) return;
   clearPOPTimer();
-  const ranked = [...ps.players].sort((a, b) => b.cards.length - a.cards.length);
-  const winner = ranked[0];
   playSfx('win');
-
-  render(`
-    ${header()}
-    <div class="container" style="max-width:560px">
-      <!-- 優勝発表 -->
-      <div style="background:linear-gradient(135deg,#fffbeb,#fef3c7);border-radius:20px;padding:32px;text-align:center;margin-bottom:20px;box-shadow:var(--shadow)">
-        <div style="font-size:3.5rem">🏆</div>
-        <h2 style="color:#d97706;margin:8px 0">ゲーム終了！</h2>
-        <p style="font-size:1.4rem;font-weight:800">${winner.name} さんの勝ち！</p>
-        <p style="color:var(--muted)">${winner.cards.length}枚のカードを獲得</p>
-      </div>
-
-      <!-- 順位表 -->
-      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px">
-        <table class="ranking-table">
-          <thead><tr><th>順位</th><th>名前</th><th>獲得カード</th></tr></thead>
-          <tbody>
-            ${ranked.map((p, i) => `
-              <tr>
-                <td class="rank-no">${i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `${i+1}`}</td>
-                <td style="font-weight:${i===0?'800':'400'}">${p.name}</td>
-                <td>🃏 ${p.cards.length}枚</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-
-      <!-- 練習カード -->
-      ${ps.practiceCards.length > 0 ? `
-        <div class="card" style="margin-bottom:16px;border-left:4px solid #f59e0b">
-          <h3 style="color:#d97706;margin-bottom:12px">📝 練習しよう！読めなかった単語（${ps.practiceCards.length}語）</h3>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-            ${ps.practiceCards.map(c => `
-              <div style="background:#fffbeb;border-radius:8px;padding:8px 12px;font-size:.9rem">
-                <strong>${escapeHtml(c.en)}</strong> <span style="color:var(--muted)">— ${escapeHtml(c.ja)}</span>
-              </div>
-            `).join('')}
-          </div>
-        </div>
-      ` : `<div class="card" style="text-align:center;margin-bottom:16px;color:var(--success)">🎉 全員全ての単語を読めました！</div>`}
-
-      <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" data-click="restartPOP">もう一度</button>
-        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
-      </div>
-    </div>
-  `);
+  ps.phase = 'result';
+  finishRankedActivity(ps.rankRound, {
+    title: 'ゲーム終了！', emoji: '🃏', retryAction: 'restartPOP',
+    eligible: completed, score: Math.max(...ps.players.map(p => p.cards.length)),
+  });
 }
 
 // ===== 文型パズル（語順マスター） =====
@@ -2473,6 +2375,7 @@ function startPatternSession(list, mode) {
   const st = {
     list: shuffle(list), index: 0, correct: 0, solved: false, mode,
     startTime: Date.now(),
+    rankRound: rankSession('pattern', mode === 'textbook' ? patternLessons : [], list.length),
   };
   state.patternState = st;
   st._timer = setInterval(() => {
@@ -2683,61 +2586,19 @@ window.patternNext = () => {
   renderPattern();
 };
 
-async function showPatternResult() {
+function showPatternResult() {
   const st = state.patternState;
-  if (st._timer) clearInterval(st._timer);
-  const rawSec     = (Date.now() - st.startTime) / 1000;
-  const taps       = st.penaltyTaps || 0;
-  const penaltySec = taps * 5;                // 間違いタップ1回 = +5秒
-  const timeSec    = rawSec + penaltySec;     // ランキングはペナルティ込み
-  const timeStr    = formatMemTime(timeSec * 1000);
-  const nQ      = st.list.length;
-  const s       = state.student;
-  const modeLabel = PATTERN_MODE_LABEL[st.mode] || st.mode;
+  if (st.rankRound.finished) return;
+  clearInterval(st._timer);
+  const timeMs = Date.now() - st.startTime + (st.penaltyTaps || 0) * 5000;
+  if (st.correct === st.list.length) addPoints(state.student.id, CONFIG.points.patternPerfect);
+  savePersonalBest('pattern', { timeSec: timeMs / 1000, total: st.list.length, correct: st.correct });
   playSfx('win');
-
-  const perfect = st.correct === nQ;
-  const bonus = perfect ? CONFIG.points.patternPerfect : 0;
-  if (bonus > 0) addPoints(s.id, bonus);
-
-  render(`
-    ${header()}
-    <div class="container" style="max-width:520px;padding-top:32px;text-align:center">
-      <div style="font-size:3rem">🧩</div>
-      <p style="color:var(--muted);margin-top:12px">結果を計算中…</p>
-    </div>
-  `);
-
-
-  let record;
-  try {
-    record = savePersonalBest('pattern', { timeSec, total: nQ, correct: st.correct });
-  } catch {}
-  if (state.student !== s || state.screen !== 'pattern') return;
-  const nick = PATTERN_NICKNAME[st.mode];
-
-  render(`
-    ${header()}
-    <div class="container" style="max-width:560px">
-      <div style="background:linear-gradient(135deg,#eff6ff,#e0e7ff);border-radius:20px;
-        padding:28px 24px;text-align:center;margin-bottom:20px;box-shadow:var(--shadow)">
-        <div style="font-size:3rem;margin-bottom:4px">🧩</div>
-        <h2 style="color:#4338ca;margin-bottom:4px">全問クリア！</h2>
-        <p style="color:var(--primary);font-weight:800;margin-bottom:12px">${nick ? nick.name + '／' : ''}${modeLabel}</p>
-        <div style="font-size:2.6rem;font-weight:900;color:#1e293b;font-variant-numeric:tabular-nums">${timeStr}</div>
-        <p style="color:var(--muted);margin:6px 0 4px">${nQ}問 ／ 正解 ${st.correct}</p>
-        ${taps > 0 ? `<p style="color:#ef4444;font-weight:700;font-size:.9rem;margin-bottom:8px">⏱ まちがい ${taps}回 → +${penaltySec}秒 加算（実タイム ${formatMemTime(rawSec * 1000)}）</p>` : ''}
-        ${perfect ? `<p style="color:var(--accent);font-weight:700">パーフェクト！ +${bonus}pt 🎉</p>` : ''}
-        <div class="pts-earned">+${st.correct * CONFIG.points.patternCorrect + bonus} pt</div>
-        ${personalBestLine(record, '自己ベスト')}
-      </div>
-      <div style="display:flex;gap:10px">
-        <button class="btn-secondary" style="flex:1" data-click="patternMode" data-arg="${escapeHtml(st.mode)}">もう一度</button>
-        <button class="btn-secondary" style="flex:1" data-click="startPattern">型を選び直す</button>
-        <button class="btn-primary" style="flex:1" data-click="showHome">ホームへ</button>
-      </div>
-    </div>
-  `);
+  finishRankedActivity(st.rankRound, {
+    title: '全問クリア！', emoji: '🧩',
+    retryAction: 'patternMode',
+    retryArg: st.mode, timeMs,
+  });
 }
 
 // --- ランクアップ演出 ---
@@ -3319,8 +3180,8 @@ window.addEventListener('pageshow', event => {
 });
 const actions = {
   showLogin: value => showLogin(value),
-  typeWeak: () => startTypingHint(getWeakWords()),
-  quizWeak: () => startQuiz(getWeakWords()),
+  typeWeak: () => startTypingHint(getWeakWords(), []),
+  quizWeak: () => startQuiz(getWeakWords(), []),
   showHome: () => showHome(),
   showLessonSelect: value => showLessonSelect(value),
   startPattern: () => startPattern(),
@@ -3345,7 +3206,7 @@ const actions = {
   resolvePOP: () => resolvePOP(),
   speakWord: value => speakWord(value),
   cardResult: value => cardResult(value === 'true'),
-  endPOP: () => { if (confirm('ゲームを終了しますか？')) showPOPResult(); },
+  endPOP: () => { if (confirm('ゲームを終了しますか？')) showPOPResult(false); },
   restartPOP: () => showPOPSetup(state.popWords),
   patternMode: value => patternMode(value),
   togglePatternLesson: (value, el) => togglePatternLesson(value, el),
