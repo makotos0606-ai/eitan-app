@@ -189,17 +189,27 @@ async function getWords(grade, cls, lesson) {
   return (await getWordsRaw(grade, cls, lesson)).filter(w => w.kind !== 'pattern');
 }
 
-// 1年 Lesson 8 の通常練習は、本文を読む助けになる語句だけを使う。
+// 1年の指定レッスンでは、通常練習に本文の重要フレーズだけを使う。
 // 教材の原本と、先生画面の管理・コピーには影響させない。
-const GRADE_ONE_LESSON_EIGHT_PHRASES = new Set([
-  'read letters', 'before that', 'american newspaper', 'some of', 'working for',
-  'one thousand', 'ten thousand', 'continue to', 'make children happy', 'think of',
+const GRADE_ONE_PRACTICE_PHRASES = new Map([
+  ['Lesson 4', new Set([
+    'simple signs', 'become popular', 'at the tokyo olympics', 'at every olympics',
+    "show each country's culture", 'designing good pictograms', 'clear meanings',
+    'for everyone', 'must be universal', 'for example', 'hot spring sign',
+    'have a problem', 'look like', 'a bowl of soup', 'by adding three people',
+    'soaking in a hot spring',
+  ])],
+  ['Lesson 8', new Set([
+    'read letters', 'before that', 'american newspaper', 'some of', 'working for',
+    'one thousand', 'ten thousand', 'continue to', 'make children happy', 'think of',
+  ])],
 ]);
 
 async function getPracticeWords(grade, cls, lesson) {
   const words = await getWords(grade, cls, lesson);
-  if (grade !== '1年' || lesson !== 'Lesson 8') return words;
-  return words.filter(w => GRADE_ONE_LESSON_EIGHT_PHRASES.has(w.en.trim().toLowerCase()));
+  const phrases = grade === '1年' ? GRADE_ONE_PRACTICE_PHRASES.get(lesson) : undefined;
+  if (!phrases) return words;
+  return words.filter(w => phrases.has(w.en.trim().toLowerCase()));
 }
 
 // 指定レッスンの文型パズル文を取得
