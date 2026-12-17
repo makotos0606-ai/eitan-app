@@ -31,6 +31,7 @@ async function startApp() {
   });
   window.__auth = {
     auth,
+    signInAnonymously: authSdk.signInAnonymously,
     signInWithEmailAndPassword: authSdk.signInWithEmailAndPassword,
     signOut: authSdk.signOut,
     async verifyAppConnection() {
@@ -39,7 +40,7 @@ async function startApp() {
   };
   window.__db = firestore.initializeFirestore(firebase, { localCache: firestore.memoryLocalCache() });
   window.__firebase = firestore;
-  await import('./app.js?v=20261218-2');
+  await import('./app.js?v=20261218-3');
 }
 
 startApp().catch(() => {

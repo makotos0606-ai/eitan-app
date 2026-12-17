@@ -292,9 +292,11 @@ function showLogin(tab = 'student', message = '') {
             <select id="login-class" required><option value="">組を選ぶ</option>${options(CONFIG.classes)}</select></div>
           <div class="form-group"><label for="login-number">出席番号</label>
             <select id="login-number" required><option value="">番号を選ぶ</option>${options(CONFIG.numbers)}</select></div>
-        ` : '<p>先生用パスワードを入力してください。</p>'}
-        <div class="form-group"><label for="pw-input">パスワード</label>
-          <input type="password" id="pw-input" autocomplete="off" maxlength="4096" required></div>
+        ` : `
+          <p>先生用パスワードを入力してください。</p>
+          <div class="form-group"><label for="pw-input">パスワード</label>
+            <input type="password" id="pw-input" autocomplete="off" maxlength="4096" required></div>
+        `}
         <button type="submit" class="btn-primary btn-full">ログイン</button>
       </form>
       <button id="login-connection-check" type="button">接続を確認</button>
@@ -323,10 +325,10 @@ function showLogin(tab = 'student', message = '') {
   document.getElementById('app-login').addEventListener('submit', event => {
     event.preventDefault();
     if (loginPending) return;
-    const pass = document.getElementById('pw-input');
-    const password = pass.value;
-    pass.value = '';
     if (tab === 'teacher') {
+      const pass = document.getElementById('pw-input');
+      const password = pass.value;
+      pass.value = '';
       completeLogin('teacher', password);
       return;
     }
@@ -334,7 +336,7 @@ function showLogin(tab = 'student', message = '') {
     const cls = document.getElementById('login-class').value;
     const number = Number(document.getElementById('login-number').value);
     if (CONFIG.grades.includes(grade) && CONFIG.classes.includes(cls) && CONFIG.numbers.includes(number)) {
-      completeLogin('student', password, { grade, class: cls, number });
+      completeLogin('student', null, { grade, class: cls, number });
     }
   });
 }
@@ -352,11 +354,12 @@ async function restoreLogin() {
     const user = A.auth.currentUser;
     if (user) {
       const saved = JSON.parse(sessionStorage.getItem(tabKey));
-      if (saved?.role === 'teacher') return completeLogin('teacher', null, null, user);
+      if (saved?.role === 'teacher' && !user.isAnonymous) return completeLogin('teacher', null, null, user);
       if (saved?.role === 'student' && CONFIG.grades.includes(saved.grade) &&
           CONFIG.classes.includes(saved.class) && CONFIG.numbers.includes(saved.number)) {
         const { grade, class: cls, number } = saved;
-        return completeLogin('student', null, { grade, class: cls, number }, user);
+        if (!user.isAnonymous) await A.signOut(A.auth);
+        return completeLogin('student', null, { grade, class: cls, number }, user.isAnonymous ? user : null);
       }
     }
   } catch { /* 破損した情報は復元しない */ }
@@ -372,19 +375,24 @@ async function completeLogin(role, password, selection, restoredUser = null) {
   if (loginError) loginError.textContent = '確認中…';
   let stage = 'auth';
   try {
-    const email = role === 'student' ? 'practice@students.eitan.invalid' : 'teacher@staff.eitan.invalid';
-    const user = restoredUser || (await A.signInWithEmailAndPassword(A.auth, email, password)).user;
     stage = 'app-check';
     if (loginError) loginError.textContent = '安全性確認中…';
     await A.verifyAppConnection();
+    stage = 'auth';
+    const user = restoredUser || (role === 'student'
+      ? await A.signInAnonymously(A.auth)
+      : await A.signInWithEmailAndPassword(A.auth, 'teacher@staff.eitan.invalid', password)).user;
     stage = 'membership';
-    const member = await F.getDocFromServer(F.doc(db, 'members', user.uid));
-    const profile = member.data();
-    if (!profile?.enabled || profile.role !== role) throw new Error('Access denied');
-    rememberLogin({ role, ...selection });
     if (role === 'student') {
+      if (!user.isAnonymous || !selection) throw new Error('Access denied');
       state.student = { id: user.uid, ...selection, points: 0 };
+    } else {
+      if (role !== 'teacher' || user.isAnonymous) throw new Error('Access denied');
+      const member = await F.getDocFromServer(F.doc(db, 'members', user.uid));
+      const profile = member.data();
+      if (!profile?.enabled || profile.role !== 'teacher') throw new Error('Access denied');
     }
+    rememberLogin({ role, ...selection });
     state.role = role;
     stage = 'home';
     if (role === 'teacher') await showTeacher();
@@ -414,7 +422,7 @@ async function completeLogin(role, password, selection, restoredUser = null) {
       document.getElementById('login-class').value = selection.class;
       document.getElementById('login-number').value = selection.number;
     }
-    document.getElementById('pw-input').focus();
+    document.getElementById('pw-input')?.focus();
   } finally {
     loginPending = false;
   }
@@ -2677,11 +2685,11 @@ function noticeBoardKey(grade, cls) {
   return g && c ? `g${g}-c${c}` : null;
 }
 
-function noticeCollection(key) {
-  return F.collection(db, 'announcementBoards', key, 'posts');
+function noticeCollection(key, archive = false) {
+  return F.collection(db, 'announcementBoards', key, archive ? 'posts' : 'publicPosts');
 }
 
-async function showNoticeList(grade, cls, target) {
+async function showNoticeList(grade, cls, target, archive = false) {
   const key = noticeBoardKey(grade, cls);
   if (!key || !target) return;
   const generation = Symbol();
@@ -2689,7 +2697,7 @@ async function showNoticeList(grade, cls, target) {
   const current = () => target.isConnected && noticeFetches.get(target) === generation;
   target.textContent = '連絡を読み込み中…';
   try {
-    const q = F.query(noticeCollection(key), F.orderBy('postedAt', 'desc'), F.limit(NOTICE_LIMIT));
+    const q = F.query(noticeCollection(key, archive), F.orderBy('postedAt', 'desc'), F.limit(NOTICE_LIMIT));
     const result = await F.getDocsFromServer(q);
     if (!current()) return;
     if (result.empty) {
@@ -2734,7 +2742,7 @@ function renderTeacherBoard() {
   return `
     <div class="card" style="margin-bottom:16px">
       <h2>📋 先生からの連絡</h2>
-      <p style="margin:8px 0 16px;color:var(--muted)">投稿先を選んでください。共通ログインの掲示板です。生徒の氏名・成績など、個人情報は書かないでください。</p>
+      <p style="margin:8px 0 16px;color:var(--muted)">URLを知る人は誰でも学年・組を選んで読めます。氏名・成績・パスワードなど、公開できない情報は書かないでください。</p>
       <form id="notice-form">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div class="form-group"><label for="notice-grade">学年</label>
@@ -2754,6 +2762,10 @@ function renderTeacherBoard() {
       <h3 style="margin-bottom:8px">投稿済みの連絡（最新${NOTICE_LIMIT}件）</h3>
       <button type="button" class="btn-secondary btn-sm" data-click="refreshTeacherBoard" style="margin-bottom:10px">更新</button>
       <div id="teacher-notice-list" aria-live="polite">学年と組を選ぶと、そのクラスの連絡を確認できます。</div>
+      <details id="notice-archive" style="margin-top:18px">
+        <summary>パスワード廃止前の連絡（先生のみ閲覧可）</summary>
+        <div id="teacher-archive-list"></div>
+      </details>
     </section>
   `;
 }
@@ -2763,11 +2775,15 @@ function refreshTeacherBoard() {
   const grade = document.getElementById('notice-grade').value;
   const cls = document.getElementById('notice-class').value;
   const target = document.getElementById('teacher-notice-list');
+  const archive = document.getElementById('teacher-archive-list');
+  noticeFetches.delete(archive);
+  archive.textContent = '学年と組を選んでください。';
   if (!noticeBoardKey(grade, cls)) {
     noticeFetches.delete(target);
     target.textContent = '学年と組を選ぶと、そのクラスの連絡を確認できます。';
     return;
   }
+  if (document.getElementById('notice-archive').open) void showNoticeList(grade, cls, archive, true);
   return showNoticeList(grade, cls, target);
 }
 
@@ -2775,6 +2791,9 @@ function bindTeacherBoard() {
   const form = document.getElementById('notice-form');
   const gradeEl = document.getElementById('notice-grade');
   const classEl = document.getElementById('notice-class');
+  document.getElementById('notice-archive').addEventListener('toggle', event => {
+    if (event.target.open && event.target.isConnected) refreshTeacherBoard();
+  });
   gradeEl.addEventListener('change', refreshTeacherBoard);
   classEl.addEventListener('change', refreshTeacherBoard);
   form.addEventListener('submit', async event => {

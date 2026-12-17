@@ -43,8 +43,8 @@ node admin/legacy-data.mjs verify /絶対パス/legacy.backup.enc /別の安全�
   <h2>2. Authentication と権限</h2>
   <ol>
     <li>Firebase コンソール → Authentication → Sign-in method で「メール / パスワード」を有効にします。Authenticationの設定で利用できる場合は、メール列挙保護を有効にします。</li>
-    <li>Users → ユーザーを追加で <code>practice@students.eitan.invalid</code>（生徒）と <code>teacher@staff.eitan.invalid</code>（先生）を作ります。これはログイン処理用の識別子です。それぞれに新しい、異なるパスワードを設定します。生徒用は校内だけで配り、先生用はパスワード管理アプリで保管します。</li>
-    <li>Firestore Database → データで <code>members</code> コレクションを作ります。両アカウントそれぞれの Authentication の UID を文書IDにし、<code>enabled</code>（boolean）に <code>true</code>、<code>validAfter</code>（number・整数）に <code>0</code>、<code>role</code>（string）に生徒は <code>student</code>、先生は <code>teacher</code> を設定します。</li>
+    <li>生徒は「匿名」を有効にします。学年・組・番号は本人確認ではありません。教材と新規の掲示板は外部の人も閲覧できるため、個人情報や限定情報を載せないでください。旧投稿は先生だけが閲覧できます。</li>
+    <li>先生は <code>teacher@staff.eitan.invalid</code> を使用し、Firestore の <code>members</code> で先生の UID に <code>enabled</code>（boolean）を <code>true</code>、<code>validAfter</code>（整数）を初回のみ <code>0</code>、<code>role</code> を <code>teacher</code> と設定します。</li>
     <li>パスワード流出時は対象の <code>enabled</code> を <code>false</code> にして直ちに教材へのアクセスを止めます。管理者が対象ユーザーを交換し、新しいUIDを <code>members</code> に登録します。旧UIDは無効のままにします。</li>
   </ol>
 
@@ -52,7 +52,7 @@ node admin/legacy-data.mjs verify /絶対パス/legacy.backup.enc /別の安全�
   <ol>
     <li>Firebase コンソール → App Check で対象のWebアプリを選び、reCAPTCHA Enterprise のスコアベースのWebキーを登録します。許可ドメインは使用する公開ホストだけにします。</li>
     <li><code>security-config.js</code> に公開サイトキーを入れます。管理用の鍵やパスワードは書きません。GitHub Pagesに必要なファイルは <code>index.html</code>、<code>app.js</code>、<code>firebase-init.js</code>、<code>security-config.js</code>、<code>style.css</code>、<code>manifest.json</code>、<code>icon.svg</code> です。</li>
-    <li>学校で実際に使う端末・回線で、共通パスワードによる複数端末のログイン、先生による教材の追加・削除、未ログイン時の拒否、生徒による教材編集の拒否、旧3コレクションの拒否、ログアウト後の記録消去を確認します。</li>
+    <li>学校の端末・回線で、学年・組・番号によるログイン、再読み込み、先生のパスワード認証、先生のみの教材編集と投稿、旧投稿の閲覧制限、ログアウトを確認します。ログイン画面の画像は login-qr.png です。</li>
     <li>App Checkのメトリクスで正規の通信が確認できたら、Cloud Firestoreへの適用を有効にして再テストします。AuthenticationにもApp Checkを適用する場合は、同じプロジェクトでIdentity Platformの条件とSparkの上限を確認し、別途動作確認します。</li>
     <li>確認が済んだURLを生徒に案内します。Firestoreの日次使用量、reCAPTCHAの月間使用量、ログイン失敗率を当面確認します。</li>
   </ol>
