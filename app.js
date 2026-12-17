@@ -534,6 +534,11 @@ function showHome() {
           <h3>この回の記録</h3>
           <p>自分のポイントと自己ベストを見る</p>
         </div>
+        <button type="button" class="menu-card" data-click="showStudentBoard" style="font:inherit;color:inherit">
+          <span class="icon" aria-hidden="true">📋</span>
+          <strong style="display:block;font-size:1.05rem;margin-bottom:6px">掲示板</strong>
+          <p>先生からの連絡を見る</p>
+        </button>
       </div>
     </div>
   `);
@@ -2618,6 +2623,152 @@ function showRankUp(rank) {
   document.body.appendChild(el);
 }
 
+// --- 先生からの連絡 ---
+const NOTICE_LIMIT = 30;
+const noticeFetches = new WeakMap();
+const noticeDate = new Intl.DateTimeFormat('ja-JP', {
+  timeZone: 'Asia/Tokyo', dateStyle: 'medium', timeStyle: 'short',
+});
+
+function noticeBoardKey(grade, cls) {
+  const g = CONFIG.grades.indexOf(grade) + 1;
+  const c = CONFIG.classes.indexOf(cls) + 1;
+  return g && c ? `g${g}-c${c}` : null;
+}
+
+function noticeCollection(key) {
+  return F.collection(db, 'announcementBoards', key, 'posts');
+}
+
+async function showNoticeList(grade, cls, target) {
+  const key = noticeBoardKey(grade, cls);
+  if (!key || !target) return;
+  const generation = Symbol();
+  noticeFetches.set(target, generation);
+  const current = () => target.isConnected && noticeFetches.get(target) === generation;
+  target.textContent = '連絡を読み込み中…';
+  try {
+    const q = F.query(noticeCollection(key), F.orderBy('postedAt', 'desc'), F.limit(NOTICE_LIMIT));
+    const result = await F.getDocsFromServer(q);
+    if (!current()) return;
+    if (result.empty) {
+      target.textContent = '連絡はまだありません。';
+      return;
+    }
+    target.innerHTML = result.docs.map(d => {
+      const { title, body, postedAt } = d.data();
+      const stamp = postedAt?.toDate?.();
+      const date = stamp && Number.isFinite(stamp.getTime()) ? noticeDate.format(stamp) : '';
+      return `<article class="card" style="margin:0 0 12px;padding:18px;overflow-wrap:anywhere">
+        <h3>${escapeHtml(title)}</h3>
+        <p style="color:var(--muted);font-size:.8rem;margin:4px 0 12px">${escapeHtml(date)}</p>
+        <p style="white-space:pre-wrap;line-height:1.65">${escapeHtml(body)}</p>
+      </article>`;
+    }).join('');
+  } catch {
+    if (current()) target.textContent = '連絡を読み込めませんでした。「更新」を押して再度お試しください。';
+  }
+}
+
+function showStudentBoard() {
+  if (state.role !== 'student' || !state.student) return;
+  const { grade, class: cls } = state.student;
+  state.screen = 'announcements';
+  render(`
+    ${header()}
+    <div class="container" style="max-width:720px">
+      <div class="card" style="margin-bottom:16px">
+        <h2>📋 掲示板</h2>
+        <p style="margin:8px 0 12px;color:var(--muted)">${escapeHtml(grade)}${escapeHtml(cls)}への連絡</p>
+        <button type="button" class="btn-secondary" data-click="showHome">← ホームへ</button>
+        <button type="button" class="btn-secondary" data-click="showStudentBoard">更新</button>
+      </div>
+      <div id="notice-list" aria-live="polite"></div>
+    </div>
+  `);
+  return showNoticeList(grade, cls, document.getElementById('notice-list'));
+}
+
+function renderTeacherBoard() {
+  return `
+    <div class="card" style="margin-bottom:16px">
+      <h2>📋 先生からの連絡</h2>
+      <p style="margin:8px 0 16px;color:var(--muted)">投稿先を選んでください。共通ログインの掲示板です。生徒の氏名・成績など、個人情報は書かないでください。</p>
+      <form id="notice-form">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <div class="form-group"><label for="notice-grade">学年</label>
+            <select id="notice-grade" required><option value="">学年を選ぶ</option>${options(CONFIG.grades)}</select></div>
+          <div class="form-group"><label for="notice-class">組</label>
+            <select id="notice-class" required><option value="">組を選ぶ</option>${options(CONFIG.classes)}</select></div>
+        </div>
+        <div class="form-group"><label for="notice-title">件名</label>
+          <input id="notice-title" type="text" required maxlength="80"></div>
+        <div class="form-group"><label for="notice-body">本文</label>
+          <textarea id="notice-body" required maxlength="2000" rows="6" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit"></textarea></div>
+        <button type="submit" class="btn-primary">掲示板に投稿</button>
+        <p id="notice-status" role="status" style="margin-top:10px"></p>
+      </form>
+    </div>
+    <section aria-label="投稿済みの連絡">
+      <h3 style="margin-bottom:8px">投稿済みの連絡（最新${NOTICE_LIMIT}件）</h3>
+      <button type="button" class="btn-secondary btn-sm" data-click="refreshTeacherBoard" style="margin-bottom:10px">更新</button>
+      <div id="teacher-notice-list" aria-live="polite">学年と組を選ぶと、そのクラスの連絡を確認できます。</div>
+    </section>
+  `;
+}
+
+function refreshTeacherBoard() {
+  if (state.role !== 'teacher' || state.teacherTab !== 'board') return;
+  const grade = document.getElementById('notice-grade').value;
+  const cls = document.getElementById('notice-class').value;
+  const target = document.getElementById('teacher-notice-list');
+  if (!noticeBoardKey(grade, cls)) {
+    noticeFetches.delete(target);
+    target.textContent = '学年と組を選ぶと、そのクラスの連絡を確認できます。';
+    return;
+  }
+  return showNoticeList(grade, cls, target);
+}
+
+function bindTeacherBoard() {
+  const form = document.getElementById('notice-form');
+  const gradeEl = document.getElementById('notice-grade');
+  const classEl = document.getElementById('notice-class');
+  gradeEl.addEventListener('change', refreshTeacherBoard);
+  classEl.addEventListener('change', refreshTeacherBoard);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (state.role !== 'teacher' || state.teacherTab !== 'board') return;
+    const [grade, cls] = [gradeEl.value, classEl.value];
+    const key = noticeBoardKey(grade, cls);
+    const titleEl = document.getElementById('notice-title');
+    const bodyEl = document.getElementById('notice-body');
+    const status = document.getElementById('notice-status');
+    const button = form.querySelector('button[type=submit]');
+    if (button.disabled) return;
+    const [title, body] = [titleEl.value.trim(), bodyEl.value.trim()];
+    if (!key || !title || !body || title.length > 80 || body.length > 2000) {
+      status.textContent = '学年・組・件名・本文を確認してください。';
+      return;
+    }
+    const fields = [gradeEl, classEl, titleEl, bodyEl, button];
+    fields.forEach(el => { el.disabled = true; });
+    status.textContent = '投稿中…';
+    try {
+      await F.addDoc(noticeCollection(key), { title, body, postedAt: F.serverTimestamp() });
+      if (!form.isConnected) return;
+      titleEl.value = '';
+      bodyEl.value = '';
+      status.textContent = `${grade}${cls}へ投稿しました。`;
+      void refreshTeacherBoard();
+    } catch {
+      status.textContent = '投稿できませんでした。入力内容は残っています。';
+    } finally {
+      fields.forEach(el => { el.disabled = false; });
+    }
+  });
+}
+
 // --- 先生ダッシュボード ---
 function showTeacher() {
   state.screen = 'teacher';
@@ -2640,6 +2791,8 @@ async function renderTeacher() {
     content = renderTeacherPattern();
   } else if (tab === 'settings') {
     content = renderTeacherSettings();
+  } else if (tab === 'board') {
+    content = renderTeacherBoard();
   }
 
   if (state.role !== 'teacher' || state.teacherTab !== tab) return;
@@ -2649,6 +2802,7 @@ async function renderTeacher() {
       <div class="teacher-tabs">
         <button class="${tab === 'words' ? 'active' : 'inactive'}" data-click="teacherTab" data-arg="words">単語管理</button>
         <button class="${tab === 'pattern' ? 'active' : 'inactive'}" data-click="teacherTab" data-arg="pattern">文型パズル</button>
+        <button class="${tab === 'board' ? 'active' : 'inactive'}" data-click="teacherTab" data-arg="board">掲示板</button>
         <button class="${tab === 'settings' ? 'active' : 'inactive'}" data-click="teacherTab" data-arg="settings">設定</button>
       </div>
       ${content}
@@ -2656,6 +2810,7 @@ async function renderTeacher() {
   `);
   if (tab === 'pattern') await loadPatternList();
   if (tab === 'words') await loadWordList();
+  if (tab === 'board') bindTeacherBoard();
 }
 
 window.teacherTab = (tab) => {
@@ -3187,6 +3342,8 @@ const actions = {
   startPattern: () => startPattern(),
   showWeakMenu: () => showWeakMenu(),
   showMyRecords: () => showMyRecords(),
+  showStudentBoard: () => showStudentBoard(),
+  refreshTeacherBoard: () => refreshTeacherBoard(),
   toggleLesson: (value, el) => toggleLesson(value, el),
   startActivity: () => startActivity(),
   checkTyping: () => checkTyping(),
