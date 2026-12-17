@@ -29,7 +29,7 @@ const CONFIG = {
 const state = {
   screen: 'login',
   role: null,           // student | teacher
-  student: null,        // { id, grade, class, number, points } — この画面のメモリーのみ
+  student: null,        // 学年・組・番号のみタブ内で復元。ポイントはメモリーのみ
   typingState: null,
   quizState: null,
   teacherTab: 'words',
@@ -299,6 +299,10 @@ function showLogin(tab = 'student', message = '') {
       </form>
       <button id="login-connection-check" type="button">接続を確認</button>
       <p id="login-error" role="status" style="color:#b91c1c;min-height:20px">${escapeHtml(message)}</p>
+      <figure style="margin:0">
+        <img src="./login-qr.png" width="180" height="180" style="max-width:100%;height:auto" alt="英単語チャレンジ！を開くQRコード">
+        <figcaption style="font-size:.9rem;color:var(--muted)">別の端末で開く</figcaption>
+      </figure>
     </div></div>
   `);
   document.getElementById('login-connection-check').addEventListener('click', async event => {
@@ -334,7 +338,34 @@ function showLogin(tab = 'student', message = '') {
     }
   });
 }
-async function completeLogin(role, password, selection) {
+const tabKey = 'eitan-login-v1';
+function rememberLogin(details) {
+  try {
+    if (details) sessionStorage.setItem(tabKey, JSON.stringify(details));
+    else sessionStorage.removeItem(tabKey);
+  } catch { /* 保存が制限された端末では再読み込み時に再認証 */ }
+}
+
+async function restoreLogin() {
+  try {
+    await A.auth.authStateReady();
+    const user = A.auth.currentUser;
+    if (user) {
+      const saved = JSON.parse(sessionStorage.getItem(tabKey));
+      if (saved?.role === 'teacher') return completeLogin('teacher', null, null, user);
+      if (saved?.role === 'student' && CONFIG.grades.includes(saved.grade) &&
+          CONFIG.classes.includes(saved.class) && CONFIG.numbers.includes(saved.number)) {
+        const { grade, class: cls, number } = saved;
+        return completeLogin('student', null, { grade, class: cls, number }, user);
+      }
+    }
+  } catch { /* 破損した情報は復元しない */ }
+  rememberLogin(null);
+  if (A.auth.currentUser) await A.signOut(A.auth).catch(() => {});
+  showLogin();
+}
+
+async function completeLogin(role, password, selection, restoredUser = null) {
   if (loginPending || state.role) return;
   loginPending = true;
   const loginError = document.getElementById('login-error');
@@ -342,7 +373,7 @@ async function completeLogin(role, password, selection) {
   let stage = 'auth';
   try {
     const email = role === 'student' ? 'practice@students.eitan.invalid' : 'teacher@staff.eitan.invalid';
-    const { user } = await A.signInWithEmailAndPassword(A.auth, email, password);
+    const user = restoredUser || (await A.signInWithEmailAndPassword(A.auth, email, password)).user;
     stage = 'app-check';
     if (loginError) loginError.textContent = '安全性確認中…';
     await A.verifyAppConnection();
@@ -350,6 +381,7 @@ async function completeLogin(role, password, selection) {
     const member = await F.getDocFromServer(F.doc(db, 'members', user.uid));
     const profile = member.data();
     if (!profile?.enabled || profile.role !== role) throw new Error('Access denied');
+    rememberLogin({ role, ...selection });
     if (role === 'student') {
       state.student = { id: user.uid, ...selection, points: 0 };
     }
@@ -360,6 +392,7 @@ async function completeLogin(role, password, selection) {
   } catch (error) {
     state.role = null;
     state.student = null;
+    rememberLogin(null);
     await A.signOut(A.auth).catch(() => {});
     const messages = {
       'auth/invalid-credential': 'パスワードが一致しません。入力をご確認ください。',
@@ -374,7 +407,14 @@ async function completeLogin(role, password, selection) {
       : error?.code === 'unavailable' ? '教材サーバーに接続できません。通信状況を確認してください（DB-NETWORK）。'
       : stage === 'membership' ? '利用権限を確認できませんでした。担当の先生にご相談ください（DB-ROLE）。'
       : '教材を表示できませんでした。担当の先生にご相談ください（DB-HOME）。';
-    showLogin(role, message);
+    if (!loginError || !loginError.isConnected) showLogin(role, message);
+    else loginError.textContent = message;
+    if (selection) {
+      document.getElementById('login-grade').value = selection.grade;
+      document.getElementById('login-class').value = selection.class;
+      document.getElementById('login-number').value = selection.number;
+    }
+    document.getElementById('pw-input').focus();
   } finally {
     loginPending = false;
   }
@@ -384,6 +424,7 @@ async function completeLogin(role, password, selection) {
 async function logout() {
   if (state.screen === 'logout') return;
   state.screen = 'logout';
+  rememberLogin(null);
   state.role = null;
   state.student = null;
   render('<div class="page-center"><p>ログアウト中…</p></div>');
@@ -3334,7 +3375,7 @@ window.addEventListener('pageshow', event => {
   if (event.persisted) location.reload();
 });
 const actions = {
-  showLogin: value => showLogin(value),
+  showLogin: value => { if (!loginPending) showLogin(value); },
   typeWeak: () => startTypingHint(getWeakWords(), []),
   quizWeak: () => startQuiz(getWeakWords(), []),
   showHome: () => showHome(),
@@ -3404,4 +3445,4 @@ for (const type of ['click', 'input', 'keydown']) {
     }
   });
 }
-showLogin();
+restoreLogin();

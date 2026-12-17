@@ -26,7 +26,9 @@ async function startApp() {
     isTokenAutoRefreshEnabled: true,
   });
 
-  const auth = authSdk.initializeAuth(firebase, { persistence: authSdk.inMemoryPersistence });
+  const auth = authSdk.initializeAuth(firebase, {
+    persistence: [authSdk.browserSessionPersistence, authSdk.inMemoryPersistence],
+  });
   window.__auth = {
     auth,
     signInWithEmailAndPassword: authSdk.signInWithEmailAndPassword,
@@ -37,7 +39,7 @@ async function startApp() {
   };
   window.__db = firestore.initializeFirestore(firebase, { localCache: firestore.memoryLocalCache() });
   window.__firebase = firestore;
-  await import('./app.js?v=20261218-1');
+  await import('./app.js?v=20261218-2');
 }
 
 startApp().catch(() => {
